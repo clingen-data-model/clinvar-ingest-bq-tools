@@ -28,7 +28,7 @@ The entire preparation pipeline is coordinated by a single orchestrator procedur
 | 03 | `03-scv-summary-proc.sql` | `clinvar_ingest.scv_summary()` | Builds the `scv_summary` table -- the central denormalized view of all SCVs in a release, parsing content JSON fields using UDF parsing functions, joining submitter and classification metadata |
 | 04 | `04-single-gene-variation-proc.sql` | `clinvar_ingest.single_gene_variation()` | Creates the `single_gene_variation` table that maps each variation to at most one representative gene, prioritizing MANE Select transcripts, then variation name gene symbols, then gene-variation associations, with the gene's symbol and HGNC id as of the release. See the [Single Gene Variation method](../methods/single-gene-variation.md). |
 | 05 | `05-gc_scv_obs-proc.sql` | `clinvar_ingest.gc_scv_obs()` | Builds the `gc_scv_obs` table for GenomeConnect (GC) submitter SCVs, joining SCV observations with parsed sample, method, trait, and citation data |
-| 06 | `06-refresh_scv_lookup-proc.sql` | `clinvar_ingest.refresh_scv_lookup()` | Refreshes the `clinvar_qa.scv_lookup` table with UUID-formatted local keys for SCV lookups from the VCI submission service |
+| 06 | `06-refresh_scv_lookup-proc.sql` | `clinvar_ingest.refresh_scv_lookup()` | Refreshes the `clingen-dev.clinvar_submitter.scv_lookup` table with UUID-formatted local keys for SCV lookups from the VCI submission service |
 | -- | `dataset-preparation-proc.sql` | `clinvar_ingest.dataset_preparation()` | Orchestrator procedure that calls all of the above in sequence |
 
 ## Execution Order
@@ -73,7 +73,7 @@ The numeric prefixes define the required execution order. Each step depends on t
 - `{schema}.scv_summary` -- Denormalized SCV summary (central output)
 - `{schema}.single_gene_variation` -- Variation-to-gene mapping
 - `{schema}.gc_scv_obs` -- GenomeConnect SCV observations
-- `clinvar_qa.scv_lookup` -- UUID-based SCV lookup for VCI
+- `clingen-dev.clinvar_submitter.scv_lookup` -- UUID-based SCV lookup for VCI, read by the ClinVarSCV function
 
 !!! info "The `scv_summary` table"
     The `scv_summary` table is the most important output of dataset preparation. It is the prerequisite for the temporal data collection stage -- the `all_schemas()` function specifically checks for the existence of `scv_summary` to determine whether a release has been fully processed.

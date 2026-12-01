@@ -5,7 +5,7 @@ BEGIN
   -- add a special table containing only local_key's that match
   -- the UUID format for SCV lookups from VCI clinvar submission service
   EXECUTE IMMEDIATE FORMAT("""
-    CREATE OR REPLACE TABLE `clingen-dx.clinvar_qa.scv_lookup`
+    CREATE OR REPLACE TABLE `clingen-dev.clinvar_submitter.scv_lookup`
     AS
       SELECT DISTINCT
         REGEXP_EXTRACT(
