@@ -1,0 +1,63 @@
+# VCEP Discrepancy Report sheet
+
+Apps Script bound to the CvC Google Sheet for the VCEP discrepancy report
+([issue #56](https://github.com/clingen-data-model/clinvar-ingest-bq-tools/issues/56)).
+The SQL is in [`../vcep-discrepancy-report-proc.sql`](../vcep-discrepancy-report-proc.sql).
+
+- Sheet: <https://drive.google.com/open?id=1HBlYY3gvf2FeI1PBEW9cyxI5l6VUGkKUMGEnUiPxuMI>
+- Script editor: <https://script.google.com/d/1dKrqFTD7VXJu2hkkGXHQiudCFveoxDvFRSpUR0y-aOtNPrAdhQAobv5a/edit>
+
+The script adds a **VCEP Report** menu to the sheet, writes the README and Status tabs,
+loads `variation_tracker.vcep_discrepancy_report_cvc` into the Report tab, and decides
+whether the data is stale.
+
+## How staleness is decided
+
+| Check | Result |
+|---|---|
+| The table doesn't exist, or its `release_date` differs from the target release (`release_on(<Report as of date> or today)`) | **rebuild**: `CALL variation_tracker.vcep_discrepancy_report_rebuild(<date or NULL>)`, then reload |
+| The sheet's release differs from the table's | **reload** |
+| `MAX(annotated_on)` in `clinvar_curator.cvc_annotations("LATEST")` is later than the sheet's load time | **reload** (the `_cvc` view joins annotations live) |
+
+The sheet's release, load time and row count are stored in document properties and
+shown on the Status tab. The procedure also skips the rebuild on its own when the
+release already matches, so calling it is always safe.
+
+## Curator columns
+
+`cvc_review_status` and `cvc_review_notes` are kept across reloads, keyed by the VCEP and
+other SCV accessions without version. Rows with curator input that drop out of the
+report are appended to a **Dropped Reviews** tab. Change the columns in
+`CONFIG.CURATOR_COLUMNS`.
+
+## Setup
+
+The sheet and its script were created with clasp; `.clasp.json` holds the script id.
+
+```bash
+cd scripts/custom-reports/vcep-discrepancy-sheet
+clasp push -f        # after editing Code.js or appsscript.json
+clasp open           # opens the script editor
+```
+
+First use in the sheet: reload the page, then **VCEP Report > Set up / reset README and
+Status tabs** (this asks for authorization once), and accept the offer to load the report.
+Turn on the daily check from the menu if you want it. It runs as you, so failures are
+emailed to you, and `CONFIG.AUTO_REFRESH` decides whether it refreshes or only records
+the status.
+
+To recreate from scratch in a new sheet:
+
+```bash
+clasp create --type sheets --title "VCEP Discrepancy Report" --rootDir .
+clasp push -f
+```
+
+## Permissions
+
+- Running a check or refresh needs BigQuery access to `clingen-dev`: run jobs, read
+  `clinvar_ingest` and `clinvar_curator`, and write `variation_tracker`.
+- Viewing the sheet needs only Sheets access.
+- The procedure must exist before the first refresh. CI deploys it when
+  `vcep-discrepancy-report-proc.sql` merges to main, or run
+  `bq query --nouse_legacy_sql < ../vcep-discrepancy-report-proc.sql` by hand.
