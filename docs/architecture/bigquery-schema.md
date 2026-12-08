@@ -28,9 +28,9 @@ The `scripts/general/schema-table-functions-proc.sql` file defines table functio
 
 | Function | Description |
 |----------|-------------|
-| `clinvar_ingest.all_releases()` | Returns all known release dates with `prev_release_date` and `next_release_date`. Combines live schema detection from `INFORMATION_SCHEMA.TABLES` (looking for schemas with an `scv_summary` table) with a `historic_release_dates` table for pre-2023 releases. |
-| `clinvar_ingest.all_schemas()` | Returns all available release schemas with `schema_name`, `release_date`, `prev_release_date`, and `next_release_date`. Only includes schemas where post-processing (scv_summary creation) is complete. |
-| `clinvar_ingest.schema_on(on_date)` | Returns the schema that was active on a given date. |
+| `clinvar_ingest.all_releases()` | Returns all known release dates with `prev_release_date` and `next_release_date`. Combines the release dates of the `clinvar_YYYY_MM_DD_v<major>_<minor>_<patch>` schemas in `INFORMATION_SCHEMA.TABLES` (including releases not yet post-processed) with a `historic_release_dates` table for pre-2023 releases. |
+| `clinvar_ingest.all_schemas()` | Returns all available release schemas with `schema_name`, `release_date`, `prev_release_date`, and `next_release_date`. Includes releases not yet post-processed, which the pipeline resolves before it builds their `scv_summary`. |
+| `clinvar_ingest.schema_on(on_date)` | Returns the schema that was active on a given date. When two schemas share that release date, returns the one with the highest pipeline version. |
 | `clinvar_ingest.schemas_on_or_after(date)` | Returns all schemas from a given date forward. |
 | `clinvar_ingest.schemas_on_or_before(date)` | Returns all schemas up to a given date. |
 | `clinvar_ingest.release_on(on_date)` | Returns the release that was active on a given date. |

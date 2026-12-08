@@ -29,7 +29,7 @@ AS (
         -- Note: You may need to change `region-us` to your specific BigQuery region (e.g., `region-eu`, `region-asia-southeast1`).
         FROM `region-us.INFORMATION_SCHEMA.TABLES`
         WHERE
-            REGEXP_CONTAINS(table_schema, r'^clinvar_\d{4}_\d{2}_\d{2}_v\d_\d+_\d+$')
+            REGEXP_CONTAINS(table_schema, r'^clinvar_\d{4}_\d{2}_\d{2}_v\d+_\d+_\d+$')
             -- NOTE: intentionally surfaces ALL clinvar schemas, including releases not
             -- yet post-processed (no scv_summary). The processing pipeline resolves a
             -- release via schema_on()/all_releases() BEFORE its scv_summary is built, so
@@ -83,7 +83,7 @@ AS (
         -- Note: You may need to change `region-us` to your specific BigQuery region.
         FROM `region-us.INFORMATION_SCHEMA.TABLES`
         WHERE
-            REGEXP_CONTAINS(table_schema, r'^clinvar_\d{4}_\d{2}_\d{2}_v\d_\d+_\d+$')
+            REGEXP_CONTAINS(table_schema, r'^clinvar_\d{4}_\d{2}_\d{2}_v\d+_\d+_\d+$')
             -- NOTE: intentionally NO `AND table_name = 'scv_summary'` guard — see the
             -- all_releases() note above; surfacing un-processed releases is required.
     )
@@ -111,7 +111,15 @@ AS (
         x.next_release_date
     FROM `clinvar_ingest.all_schemas`() x
     WHERE on_date >= x.release_date
-    ORDER BY 2 DESC
+    -- Two datasets can share a release date (a re-ingest under a newer pipeline version).
+    -- Pick the one with the highest pipeline version, compared as numbers (v2_10_0 is newer
+    -- than v2_9_0), so the choice is deterministic: the stored-procedures job refuses to run
+    -- when schema_on disagrees with the dataset it processes (clinvar-ingest #317).
+    ORDER BY
+        x.release_date DESC,
+        CAST(REGEXP_EXTRACT(x.schema_name, r'_v(\d+)_\d+_\d+$') AS INT64) DESC,
+        CAST(REGEXP_EXTRACT(x.schema_name, r'_v\d+_(\d+)_\d+$') AS INT64) DESC,
+        CAST(REGEXP_EXTRACT(x.schema_name, r'_v\d+_\d+_(\d+)$') AS INT64) DESC
     LIMIT 1
 );
 

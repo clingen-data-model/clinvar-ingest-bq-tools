@@ -3,9 +3,10 @@ BEGIN
 
   DECLARE cur STRUCT<schema_name STRING, release_date DATE>;
 
-  -- default to the latest schema if no schema_name argument is passed
+  -- default to the latest schema if no schema_name argument is passed; schema_on breaks a
+  -- same-date tie the way the pipeline does (highest pipeline version)
   IF (schemaName IS NULL) THEN
-    SET cur = (SELECT STRUCT(schema_name, release_date) FROM `clinvar_ingest.all_schemas`() ORDER BY release_date DESC LIMIT 1);
+    SET cur = (SELECT STRUCT(schema_name, release_date) FROM `clinvar_ingest.schema_on`(CURRENT_DATE()));
   ELSE
     SET cur = (SELECT STRUCT(schema_name, release_date) FROM `clinvar_ingest.all_schemas`() WHERE schema_name = schemaName);
   END IF;

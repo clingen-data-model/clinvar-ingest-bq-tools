@@ -32,7 +32,7 @@ The `schema-table-functions-proc.sql` file defines the foundational table functi
 | `clinvar_ingest.all_releases()` | Returns all known release dates (from both active schemas and historic records) with `prev_release_date` and `next_release_date` window columns |
 | `clinvar_ingest.release_on(on_date)` | Returns the single release that was current on a given date |
 | `clinvar_ingest.all_schemas()` | Returns all active release schemas with their release dates and adjacent release dates |
-| `clinvar_ingest.schema_on(on_date)` | Returns the single schema that was current on a given date |
+| `clinvar_ingest.schema_on(on_date)` | Returns the single schema that was current on a given date. When two schemas share that release date, returns the one with the highest pipeline version, compared as numbers (`v2_10_0` over `v2_9_0`) |
 | `clinvar_ingest.schemas_on_or_after(on_or_after_date)` | Returns all schemas from the given date forward |
 
 !!! note "Historic release dates"
