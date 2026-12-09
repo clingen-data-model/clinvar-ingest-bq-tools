@@ -10,7 +10,13 @@ The tracker report update scripts generate the variation tracker reports consume
 2. `variation_tracker.tracker_reports_rebuild(null)` -- Rebuild all active tracker reports
 3. `variation_tracker.gc_tracker_report_rebuild(null)` -- Rebuild GenomeConnect tracker reports
 
-Passing `null` to each procedure causes it to process all active reports.
+Passing `null` to each procedure causes it to process all active reports. For `gc_tracker_report_rebuild`, `null` also means the latest release: the dataset `clinvar_ingest.schema_on(CURRENT_DATE())` returns. Use this procedure for manual runs.
+
+**`tracker-report-update-release-proc.sql`** defines `clinvar_ingest.tracker_report_update_release(release_schema)`. The clinvar-ingest stored procedures job calls it for each release it processes. It runs the same three procedures, but passes `release_schema` to `gc_tracker_report_rebuild`, so the GenomeConnect report is built from that release.
+
+- **Why:** when the job works through a backlog, a newer release's dataset already exists before its `scv_summary` is built. With `null`, `gc_tracker_report_rebuild` would read that newer dataset, and either fail or build the report from the wrong release (clinvar-ingest #319).
+- **Why a separate procedure:** BigQuery has no procedure overloading, so adding an argument to `tracker_report_update()` would break its caller until both were deployed together.
+- It raises an error when `release_schema` is not a dataset in `clinvar_ingest.all_schemas()`.
 
 ## Scripts
 
@@ -20,7 +26,8 @@ Passing `null` to each procedure causes it to process all active reports.
 | 01 | `01-report-variation-proc.sql` | `variation_tracker.report_variation()` | Refreshes the `report_variation` table by collecting all variations associated with a report's submitters and genes from the temporal SCV data |
 | 02 | `02-tracker-reports-rebuild-proc.sql` | `variation_tracker.tracker_reports_rebuild()` | The main report builder -- uses a batch-first architecture to build shared temp tables once, then generates per-report tracker data with SCV priorities, alerts, and classification summaries |
 | 03 | `03-gc-tracker-report-proc.sql` | `variation_tracker.gc_tracker_report_rebuild()` | Builds GenomeConnect-specific tracker reports including `gc_variation` and `gc_case` tables with VCEP cross-references and case-level observation data |
-| -- | `tracker-report-update-proc.sql` | `clinvar_ingest.tracker_report_update()` | Orchestrator that calls all three procedures |
+| -- | `tracker-report-update-proc.sql` | `clinvar_ingest.tracker_report_update()` | Orchestrator that calls all three procedures, for the latest release |
+| -- | `tracker-report-update-release-proc.sql` | `clinvar_ingest.tracker_report_update_release(release_schema)` | Orchestrator for one release; called by the clinvar-ingest stored procedures job |
 
 ## Execution Order
 
