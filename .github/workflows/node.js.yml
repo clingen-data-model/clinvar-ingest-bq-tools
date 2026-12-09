@@ -18,7 +18,7 @@ jobs:
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v3
+      uses: actions/checkout@v5
       with:
         fetch-depth: 2  # Fetch the last two commits to ensure `git diff` works
 
@@ -43,7 +43,7 @@ jobs:
 
     - name: Setup Node.js
       if: steps.build_check.outputs.ts_files_modified == 'true'
-      uses: actions/setup-node@v3
+      uses: actions/setup-node@v5
       with:
         node-version: ${{ matrix.node-version }}
 
@@ -61,7 +61,7 @@ jobs:
 
     - name: Upload artifacts
       if: steps.build_check.outputs.ts_files_modified == 'true'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: dist
         path: ./dist
@@ -72,7 +72,7 @@ jobs:
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v3
+      uses: actions/checkout@v5
       with:
         fetch-depth: 2  # Fetch the last two commits to ensure `git diff` works
 
@@ -98,20 +98,20 @@ jobs:
 
     - name: Download artifacts
       if: needs.build.outputs.js_library_rebuilt == 'true'
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v7
       with:
         name: dist
         path: ./dist  # Make sure the files are downloaded into the correct path
 
     - name: Authenticate to Google Cloud for clingen-swc
       if: (needs.build.outputs.js_library_rebuilt == 'true') || (steps.get_changed_files.outputs.modified_files_exist == 'true')
-      uses: google-github-actions/auth@v1
+      uses: google-github-actions/auth@v3
       with:
         credentials_json: ${{ secrets.GCP_SA_KEY }}
 
     - name: Setup Google Cloud SDK
       if: (needs.build.outputs.js_library_rebuilt == 'true') || (steps.get_changed_files.outputs.modified_files_exist == 'true')
-      uses: google-github-actions/setup-gcloud@v1
+      uses: google-github-actions/setup-gcloud@v3
       with:
         version: 'latest'
 
