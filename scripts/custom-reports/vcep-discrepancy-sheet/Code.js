@@ -588,7 +588,9 @@ function writeReportValues_(ss, sheet, header, values, fields) {
   sheet.getRange(1, 1, 1, nLead).setBackground('#c6dafc');
   sheet.getRange(1, nLead + 1, nRows, nCur).setBackground('#fff8e1');
   sheet.getRange(1, nLead + 1, 1, nCur).setBackground('#ffe082');
-  sheet.getRange(1, 1, nRows, nCols).setWrapStrategy(SpreadsheetApp.WrapStrategy.CLIP).setVerticalAlignment('top');
+  // Wrap to fit in every cell, including curator_notes typed after the load; rows grow
+  // to show all their text.
+  sheet.getRange(1, 1, nRows, nCols).setWrapStrategy(SpreadsheetApp.WrapStrategy.WRAP).setVerticalAlignment('top');
 
   fields.forEach((f, i) => {
     const col = i < nLead ? i + 1 : i + nCur + 1;
