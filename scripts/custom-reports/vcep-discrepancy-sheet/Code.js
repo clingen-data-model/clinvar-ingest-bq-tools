@@ -13,8 +13,13 @@
  *   rebuild  The BigQuery table holds a different ClinVar release from the one the
  *            sheet should show (the latest, or the release in effect on the Status
  *            tab's "Report as of date"). Calls the rebuild procedure, then reloads.
- *   reload   The table is right but the sheet is behind it, or CvC annotations were
- *            added after the sheet was loaded (the view joins them live). Reloads only.
+ *   reload   The table is right but the sheet is behind it, or the CvC columns in the
+ *            view (annotations, reviews, submissions, joined live) no longer match what
+ *            the sheet loaded. Reloads only.
+ *
+ * Report columns: A and B (cvc_review_status, cvc_review_notes) come from the view, C
+ * (curator_notes) is typed by curators and kept across reloads, and the rest come
+ * from the view.
  */
 
 const CONFIG = {
@@ -40,9 +45,16 @@ const CONFIG = {
     DROPPED: 'Dropped Reviews',
   },
 
-  // Columns curators fill in. The only Report columns kept across refreshes, matched
-  // on the VCEP and other SCV accessions (version ignored).
-  CURATOR_COLUMNS: ['cvc_review_status', 'cvc_review_notes'],
+  // The view's first columns: the CvC status of the other SCV, filled in at every load.
+  CVC_STATUS_COLUMNS: ['cvc_review_status', 'cvc_review_notes'],
+  // Columns curators fill in, placed right after CVC_STATUS_COLUMNS. The only Report
+  // columns kept across refreshes, matched on the VCEP and other SCV accessions
+  // (version ignored).
+  CURATOR_COLUMNS: ['curator_notes'],
+  // Before issue #59, curators typed cvc_review_status and cvc_review_notes by hand. A
+  // Report tab still in that layout (no curator_notes column) has them carried into
+  // curator_notes at the next load.
+  LEGACY_CURATOR_COLUMNS: ['cvc_review_status', 'cvc_review_notes'],
 };
 
 // Status tab layout: label in column A, value in B, detail in C.
@@ -151,7 +163,8 @@ function checkRefreshStatus() {
     SELECT
       CAST((SELECT release_date FROM \`clinvar_ingest.release_on\`(IFNULL(${dateSql_(asOf)}, CURRENT_DATE()))) AS STRING) AS target_release,
       ${table.exists ? `(SELECT CAST(MAX(release_date) AS STRING) FROM \`${tableRef}\`)` : 'CAST(NULL AS STRING)'} AS table_release,
-      (SELECT FORMAT_TIMESTAMP('%FT%H:%M:%E3SZ', MAX(annotated_on)) FROM \`clinvar_curator.cvc_annotations\`("LATEST")) AS latest_cvc_annotation
+      (SELECT FORMAT_TIMESTAMP('%FT%H:%M:%E3SZ', MAX(annotated_on)) FROM \`clinvar_curator.cvc_annotations\`("LATEST")) AS latest_cvc_annotation,
+      ${table.exists ? `(${viewFingerprintSql_()})` : 'CAST(NULL AS STRING)'} AS view_fingerprint
   `)[0];
 
   if (!row.target_release) {
@@ -171,6 +184,7 @@ function checkRefreshStatus() {
     sheetRelease: sheet.release,
     sheetLoadedAt: sheet.loadedAt,
     sheetRows: sheet.rows,
+    viewFingerprint: row.view_fingerprint,
   };
 
   const wanted = asOf ? `the release in effect on ${asOf}` : 'the latest release';
@@ -185,9 +199,11 @@ function checkRefreshStatus() {
     status.reasons.push(status.sheetRelease
       ? `The sheet shows release ${status.sheetRelease}; the BigQuery table holds ${status.tableRelease}.`
       : `The sheet has not been loaded yet; the BigQuery table holds release ${status.tableRelease}.`);
-  } else if (status.latestCvcAnnotation && status.sheetLoadedAt && status.latestCvcAnnotation > status.sheetLoadedAt) {
+  } else if (status.viewFingerprint !== sheet.fingerprint) {
     status.action = 'reload';
-    status.reasons.push(`CvC annotations were added after the sheet was loaded (latest ${formatTime_(status.latestCvcAnnotation)}).`);
+    status.reasons.push(sheet.fingerprint
+      ? 'CvC annotations, reviews or submissions changed since the sheet was loaded.'
+      : 'The sheet was loaded before the CvC review columns were filled in automatically.');
   }
 
   writeStatus_(status, new Date());
@@ -198,7 +214,7 @@ function describeStatus_(status) {
   if (status.action === 'none') {
     return `Up to date: the sheet shows ClinVar release ${status.sheetRelease}` +
       (status.asOf ? ` (report as of ${status.asOf})` : ' (latest)') +
-      ` and includes CvC annotations up to ${formatTime_(status.sheetLoadedAt)}.`;
+      ` and its CvC review columns match BigQuery (loaded ${formatTime_(status.sheetLoadedAt)}).`;
   }
   const what = status.action === 'rebuild'
     ? 'Rebuild the BigQuery table, then reload the sheet.'
@@ -210,6 +226,14 @@ function describeStatus_(status) {
 // ============================================================================
 // Refresh
 // ============================================================================
+
+/**
+ * One value that changes whenever any row of the view changes, CvC columns included.
+ * Rows are unique per (vcep_scv, other_scv), so BIT_XOR does not cancel duplicates.
+ */
+function viewFingerprintSql_() {
+  return `SELECT CAST(BIT_XOR(FARM_FINGERPRINT(TO_JSON_STRING(v))) AS STRING) FROM \`${CONFIG.VIEW}\` v`;
+}
 
 /**
  * Brings the sheet up to date: rebuilds the BigQuery table if needed, then reloads the
@@ -230,16 +254,13 @@ function runRefresh_(source, options) {
       return status;
     }
 
-    // A forced refresh also calls the procedure: it skips cheaply when the table is
-    // current, and rebuilds when the table definition changed (which this script
-    // cannot see).
-    let procMessage = '';
-    if (status.action === 'rebuild' || opts.force) {
-      const proc = callRebuild_(status.asOf);
-      procMessage = proc
-        ? `Procedure ${proc.action}: ${proc.previous_release || 'none'} → ${proc.target_release}. `
-        : 'Procedure ran. ';
-    }
+    // Every refresh calls the procedure, a reload too: it skips the table cheaply when
+    // it is current, rebuilds it when its definition changed (which this script cannot
+    // see), and always recreates the view, so a redeployed view takes effect.
+    const proc = callRebuild_(status.asOf);
+    const procMessage = proc
+      ? `Procedure ${proc.action}: ${proc.previous_release || 'none'} → ${proc.target_release}. `
+      : 'Procedure ran. ';
 
     const loaded = loadReport_();
     const after = Object.assign({}, status, {
@@ -251,6 +272,7 @@ function runRefresh_(source, options) {
       sheetRelease: loaded.release,
       sheetLoadedAt: loaded.loadedAt,
       sheetRows: loaded.rows,
+      viewFingerprint: loaded.fingerprint,
       dropped: loaded.dropped,
     });
     writeStatus_(after, new Date());
@@ -280,60 +302,100 @@ function callRebuild_(asOf) {
 /** Replaces the Report tab with the current view contents, keeping curator columns. */
 function loadReport_() {
   const loadedAt = new Date();
+  // Taken before the rows: a change in between makes the next check reload again.
+  const fingerprint = queryObjects_(`SELECT (${viewFingerprintSql_()}) AS fp`)[0].fp;
   const result = readResults_(runJob_(`SELECT * FROM \`${CONFIG.VIEW}\` ORDER BY ${CONFIG.ORDER_BY}`));
   const fields = result.fields;
   const names = fields.map(f => f.name);
-  const iVcep = names.indexOf('vcep_scv');
-  const iOther = names.indexOf('other_scv');
   const iRelease = names.indexOf('release_date');
 
   const ss = SpreadsheetApp.getActive();
   const sheet = getOrCreateTab_(CONFIG.TABS.REPORT);
-  const previous = readCuratorInput_(sheet);
+  const previous = readCuratorInput_(sheet.getDataRange().getValues());
+  const built = buildReportRows_(fields, result.rows, previous.byKey);
+  if (built.dropped.length) archiveDropped_(previous.header, built.dropped);
+
+  writeReport_(ss, sheet, built.header, built.values, fields);
+
+  const release = result.rows.length ? result.rows[0][iRelease] : getTableRelease_();
+  setSheetState_({ release: release, loadedAt: loadedAt, rows: built.values.length, fingerprint: fingerprint });
+  return { release: release, loadedAt: loadedAt, rows: built.values.length, dropped: built.dropped.length, fingerprint: fingerprint };
+}
+
+/**
+ * Lays out the Report tab: the view's CVC_STATUS_COLUMNS, then CURATOR_COLUMNS (from
+ * priorByKey, or blank), then the rest of the view. Returns the header, the cell
+ * values, and the prior rows with curator input that are no longer in the report.
+ */
+function buildReportRows_(fields, rows, priorByKey) {
+  const names = fields.map(f => f.name);
+  const nLead = CONFIG.CVC_STATUS_COLUMNS.length;
+  if (CONFIG.CVC_STATUS_COLUMNS.some((c, i) => names[i] !== c)) {
+    throw new Error(`${CONFIG.VIEW} does not start with ${CONFIG.CVC_STATUS_COLUMNS.join(', ')}. ` +
+      `Redeploy vcep-discrepancy-report-proc.sql and refresh again.`);
+  }
+  const iVcep = names.indexOf('vcep_scv');
+  const iOther = names.indexOf('other_scv');
 
   const blank = CONFIG.CURATOR_COLUMNS.map(() => '');
   const kept = new Set();
-  const values = result.rows.map(r => {
+  const values = rows.map(r => {
     const key = reviewKey_(r[iVcep], r[iOther]);
-    const prior = previous.byKey.get(key);
+    const prior = priorByKey.get(key);
     if (prior) kept.add(key);
-    return (prior ? prior.curator : blank).concat(r.map((v, i) => toCell_(v, fields[i].type)));
+    const cells = r.map((v, i) => toCell_(v, fields[i].type));
+    return cells.slice(0, nLead).concat(prior ? prior.curator : blank, cells.slice(nLead));
   });
 
   const dropped = [];
-  previous.byKey.forEach((prior, key) => {
+  priorByKey.forEach((prior, key) => {
     if (!kept.has(key)) dropped.push(prior.row);
   });
-  if (dropped.length) archiveDropped_(previous.header, dropped);
 
-  const header = CONFIG.CURATOR_COLUMNS.concat(names);
-  writeReport_(ss, sheet, header, values, fields);
-
-  const release = result.rows.length ? result.rows[0][iRelease] : getTableRelease_();
-  setSheetState_({ release: release, loadedAt: loadedAt, rows: values.length });
-  return { release: release, loadedAt: loadedAt, rows: values.length, dropped: dropped.length };
+  const header = names.slice(0, nLead).concat(CONFIG.CURATOR_COLUMNS, names.slice(nLead));
+  return { header: header, values: values, dropped: dropped };
 }
 
 function getTableRelease_() {
   return queryObjects_(`SELECT CAST(MAX(release_date) AS STRING) AS r FROM \`${CONFIG.PROJECT_ID}.${CONFIG.TABLE.datasetId}.${CONFIG.TABLE.tableId}\``)[0].r;
 }
 
-/** Reads curator columns from the current Report tab, keyed by SCV pair. Only rows with curator input are kept. */
-function readCuratorInput_(sheet) {
+/**
+ * Reads curator columns from the Report tab's values, keyed by SCV pair. Only rows with
+ * curator input are kept. A tab still in the legacy layout has its hand-typed
+ * LEGACY_CURATOR_COLUMNS combined into the first curator column.
+ */
+function readCuratorInput_(data) {
   const byKey = new Map();
-  const data = sheet.getDataRange().getValues();
   if (data.length < 2) return { header: [], byKey: byKey };
 
   const header = data[0];
-  const curatorIdx = CONFIG.CURATOR_COLUMNS.map(c => header.indexOf(c));
   const iVcep = header.indexOf('vcep_scv');
   const iOther = header.indexOf('other_scv');
-  if (iVcep < 0 || iOther < 0 || curatorIdx.some(i => i < 0)) return { header: header, byKey: byKey };
+  if (iVcep < 0 || iOther < 0) return { header: header, byKey: byKey };
+
+  const curatorIdx = CONFIG.CURATOR_COLUMNS.map(c => header.indexOf(c));
+  const legacyIdx = CONFIG.LEGACY_CURATOR_COLUMNS.map(c => header.indexOf(c));
+  const isEmpty = v => v === '' || v === null || v === undefined;
+  let readRow;
+  if (curatorIdx.every(i => i >= 0)) {
+    readRow = row => curatorIdx.map(i => row[i]);
+  } else if (legacyIdx.every(i => i >= 0)) {
+    readRow = row => {
+      const parts = legacyIdx
+        .map((i, k) => [CONFIG.LEGACY_CURATOR_COLUMNS[k], row[i]])
+        .filter(p => !isEmpty(p[1]) && String(p[1]).trim() !== '')
+        .map(p => `${p[0]}: ${p[1]}`);
+      return [parts.join('; ')].concat(CONFIG.CURATOR_COLUMNS.slice(1).map(() => ''));
+    };
+  } else {
+    return { header: header, byKey: byKey };
+  }
 
   for (let r = 1; r < data.length; r++) {
     const row = data[r];
-    const curator = curatorIdx.map(i => row[i]);
-    if (curator.every(v => v === '' || v === null)) continue;
+    const curator = readRow(row);
+    if (curator.every(isEmpty)) continue;
     byKey.set(reviewKey_(row[iVcep], row[iOther]), { curator: curator, row: row });
   }
   return { header: header, byKey: byKey };
@@ -382,20 +444,25 @@ function writeReport_(ss, sheet, header, values, fields) {
     Sheets.Spreadsheets.Values.update({ values: chunk }, ssId, `${tab}!A${start + 2}`, { valueInputOption: 'RAW' });
   }
 
-  // Formatting
+  // Formatting: CvC status columns blue, curator columns yellow.
+  const nLead = CONFIG.CVC_STATUS_COLUMNS.length;
   const nCur = CONFIG.CURATOR_COLUMNS.length;
   sheet.setFrozenRows(1);
   sheet.getRange(1, 1, 1, nCols).setFontWeight('bold').setBackground('#e8eaed');
-  sheet.getRange(1, 1, nRows, nCur).setBackground('#fff8e1');
-  sheet.getRange(1, 1, 1, nCur).setBackground('#ffe082');
+  sheet.getRange(1, 1, nRows, nLead).setBackground('#e8f0fe');
+  sheet.getRange(1, 1, 1, nLead).setBackground('#c6dafc');
+  sheet.getRange(1, nLead + 1, nRows, nCur).setBackground('#fff8e1');
+  sheet.getRange(1, nLead + 1, 1, nCur).setBackground('#ffe082');
   sheet.getRange(1, 1, nRows, nCols).setWrapStrategy(SpreadsheetApp.WrapStrategy.CLIP).setVerticalAlignment('top');
 
   fields.forEach((f, i) => {
-    const col = nCur + i + 1;
+    const col = i < nLead ? i + 1 : i + nCur + 1;
     if (f.type === 'DATE') sheet.getRange(2, col, nRows - 1, 1).setNumberFormat('yyyy-mm-dd');
     if (f.name === 'other_evidence_summary') sheet.setColumnWidth(col, 400);
   });
-  sheet.setColumnWidth(nCur, 250);
+  sheet.setColumnWidth(1, 260);
+  sheet.setColumnWidth(2, 400);
+  sheet.setColumnWidth(nLead + nCur, 250);
 
   // Make clinvar_link clickable.
   const iLink = header.indexOf('clinvar_link');
@@ -518,6 +585,7 @@ function getSheetState_() {
     release: p.sheetRelease || null,
     loadedAt: p.sheetLoadedAt ? new Date(p.sheetLoadedAt) : null,
     rows: p.sheetRows ? Number(p.sheetRows) : null,
+    fingerprint: p.sheetCvcFingerprint || null,
   };
 }
 
@@ -526,6 +594,7 @@ function setSheetState_(state) {
     sheetRelease: state.release || '',
     sheetLoadedAt: state.loadedAt.toISOString(),
     sheetRows: String(state.rows),
+    sheetCvcFingerprint: state.fingerprint || '',
   });
 }
 
@@ -699,9 +768,9 @@ function setupStatusTab_() {
     tableRelease: ['BigQuery table release', ''],
     tableBuiltAt: ['BigQuery table built', ''],
     sheetRelease: ['Sheet data release', ''],
-    sheetLoadedAt: ['Sheet loaded', 'CvC annotation columns are current as of this time.'],
+    sheetLoadedAt: ['Sheet loaded', 'The CvC review columns are current as of this time.'],
     sheetRows: ['Rows in sheet', ''],
-    latestCvc: ['Latest CvC annotation', 'Most recent annotation in BigQuery. Newer than "Sheet loaded" means a reload is needed.'],
+    latestCvc: ['Latest CvC annotation', 'Most recent annotation in BigQuery. A check reloads when any CvC annotation, review or submission behind the report changes.'],
     lastChecked: ['Last checked', ''],
     dailyCheck: ['Daily check', ''],
   };
@@ -757,7 +826,7 @@ function readmeRows_() {
     row(['Report', 'The data: one row per VCEP SCV × conflicting single-submitter SCV.']),
     row(['Status', 'Which ClinVar release is loaded, whether a refresh is needed, and the "Report as of date" setting.']),
     row(['Refresh Log', 'Every check and refresh: when, who, and what changed.']),
-    row(['Dropped Reviews', 'Appears after a refresh removes rows you had filled in (see "Your columns" below).']),
+    row(['Dropped Reviews', 'Appears after a refresh removes rows you had filled in (see "CvC review columns and your column" below).']),
     p(''),
 
     row(['Discrepancy categories'], 'h'),
@@ -777,8 +846,19 @@ function readmeRows_() {
     p('• Flagged submissions are left out.'),
     p(''),
 
-    row(['Your columns'], 'h'),
-    p('cvc_review_status and cvc_review_notes (yellow) are for you. They are the only columns kept when the report is refreshed, matched on the VCEP and other SCV accessions (ignoring version). Anything typed in other columns is overwritten at the next refresh.'),
+    row(['CvC review columns and your column'], 'h'),
+    p('cvc_review_status and cvc_review_notes (blue, columns A and B) are filled in from the CvC curation data at every refresh: the latest CvC annotation on the other SCV and where it stands. Edits to them are overwritten.'),
+    row(['cvc_review_status', 'Meaning'], 'th'),
+    row(['not annotated', 'No CvC annotation on the other SCV yet.']),
+    row(['<action> – awaiting review', 'Annotated, not yet reviewed.']),
+    row(['<action> – reviewed, not submitted', 'Reviewed OK but not submitted to ClinVar.']),
+    row(['<action> – review: Fixed / Archive', 'The reviewer fixed or archived the annotation instead of submitting it.']),
+    row(['<action> – submitted', 'Submitted to ClinVar. A flag shows here while ClinVar has not acted on it; once ClinVar flags the SCV it leaves the report.']),
+    row(['no change', 'Reviewed: no change needed.']),
+    row(['<action> – outdated, SCV updated since', 'The annotation is on an older version of the other SCV than the report shows. The submitter has updated it since: it may need a new look.']),
+    row(['<action> – on a later SCV version', 'Only with a "Report as of date": the annotation is on a newer version than that release has.']),
+    p('cvc_review_notes holds the reason, the curator\'s notes, who annotated which version and when, the review, and the batch.'),
+    p('curator_notes (yellow, column C) is for you. It is the only column kept when the report is refreshed, matched on the VCEP and other SCV accessions (ignoring version). Anything typed in other columns is overwritten at the next refresh. Notes typed into columns A and B before they were filled in automatically were moved here.'),
     p(`If a row you filled in is no longer in the report after a refresh (for example, a submitter updated their classification), the old row is moved to the ${CONFIG.TABS.DROPPED} tab with the date it dropped out.`),
     p('Sorting and filtering the Report tab is fine; your entries follow their rows.'),
     p(''),
@@ -788,7 +868,7 @@ function readmeRows_() {
     row(['Check whether a refresh is needed', 'Compares the sheet with BigQuery and updates the Status tab.']),
     row(['Refresh now', 'Rebuilds the BigQuery table if a different ClinVar release is needed, then reloads the Report tab. Takes 1–3 minutes.']),
     row(['Turn on / off daily check', `Checks every morning around ${CONFIG.DAILY_CHECK_HOUR}:00 and refreshes when needed. It runs as the person who turned it on, and failures are emailed to them.`]),
-    p('A refresh is needed when (a) a new ClinVar release has been loaded into BigQuery, or the "Report as of date" on the Status tab points at a different release; or (b) CvC annotations were added since the sheet was loaded. (b) only needs a reload, which updates the other_cvc_* columns.'),
+    p('A refresh is needed when (a) a new ClinVar release has been loaded into BigQuery, or the "Report as of date" on the Status tab points at a different release; or (b) CvC annotations, reviews or submissions behind the report changed since the sheet was loaded. (b) only needs a reload, which updates the CvC review columns.'),
     p('To look at an older release, enter a date in "Report as of date" on the Status tab and refresh. Clear it and refresh again to return to the latest release.'),
     p('Checking and refreshing need BigQuery access to the clingen-dev project. Viewing the sheet does not.'),
     p(''),
@@ -797,8 +877,9 @@ function readmeRows_() {
     row(['Column', 'Meaning'], 'th'),
   ];
   [
-    ['cvc_review_status', 'Yours: review status for this pair.'],
-    ['cvc_review_notes', 'Yours: notes for this pair.'],
+    ['cvc_review_status', 'Filled in: CvC status of the other SCV (see above).'],
+    ['cvc_review_notes', 'Filled in: reason, notes, annotation, review and batch of that CvC annotation.'],
+    ['curator_notes', 'Yours: notes for this pair, kept across refreshes.'],
     ['release_date', 'ClinVar release the row comes from.'],
     ['alert_type / alert_priority', 'Discrepancy category and its sort order (1–5, see above).'],
     ['vcep_submitter, vcep_submitter_abbrev', 'The expert panel.'],
