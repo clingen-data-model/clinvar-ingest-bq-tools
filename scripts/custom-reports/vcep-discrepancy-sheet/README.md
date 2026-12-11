@@ -85,6 +85,11 @@ clasp push -f        # after editing Code.js or appsscript.json
 clasp open           # opens the script editor
 ```
 
+The README tab is rewritten automatically when the sheet is opened, or after a
+refresh, if its text in `readmeRows_()` changed since it was last written (an MD5 of
+the rows is kept in the `readmeDigest` document property). After a `clasp push`,
+reloading the sheet in the browser is enough.
+
 First use in the sheet: reload the page, then **VCEP Report > Set up / reset README and
 Status tabs** (this asks for authorization once), and accept the offer to load the report.
 Turn on the daily check from the menu if you want it. It runs as you, so failures are

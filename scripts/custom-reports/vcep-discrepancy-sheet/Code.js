@@ -100,6 +100,12 @@ function onOpen() {
   } catch (e) {
     // onOpen runs as a simple trigger; the reminder is optional.
   }
+
+  try {
+    updateReadmeIfChanged_();
+  } catch (e) {
+    // Viewers without edit access cannot rewrite the tab; the next editor's open will.
+  }
 }
 
 function menuCheck() {
@@ -286,6 +292,7 @@ function runRefresh_(source, options) {
       procMessage + `Loaded ${loaded.rows} rows.` +
       (loaded.dropped ? ` ${loaded.dropped} reviewed row(s) moved to ${CONFIG.TABS.DROPPED}.` : '') +
       (loaded.restored ? ` Notes restored on ${loaded.restored} returning row(s).` : ''));
+    updateReadmeIfChanged_();
     return after;
   } catch (e) {
     log_(source, 'error', status || {}, (Date.now() - started) / 1000, e.message);
@@ -929,6 +936,23 @@ function setupStatusTab_() {
   return sheet;
 }
 
+/**
+ * Rewrites the README tab when its text in this script differs from what the tab was
+ * last written with, so a pushed script's README shows up without "Set up / reset".
+ * Runs when the sheet is opened and after each refresh.
+ */
+function updateReadmeIfChanged_() {
+  const props = PropertiesService.getDocumentProperties();
+  const digest = readmeDigest_();
+  if (props.getProperty('readmeDigest') === digest && SpreadsheetApp.getActive().getSheetByName(CONFIG.TABS.README)) return;
+  setupReadmeTab_();
+}
+
+function readmeDigest_() {
+  const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, JSON.stringify(readmeRows_().map(r => [r.style || ''].concat(r))));
+  return bytes.map(b => ((b + 256) % 256).toString(16).padStart(2, '0')).join('');
+}
+
 function setupReadmeTab_() {
   const sheet = getOrCreateTab_(CONFIG.TABS.README);
   sheet.clear();
@@ -946,6 +970,7 @@ function setupReadmeTab_() {
   sheet.setColumnWidth(4, 260);
   sheet.getRange(1, 1, rows.length, 4).setWrap(true).setVerticalAlignment('top');
   sheet.setHiddenGridlines(true);
+  PropertiesService.getDocumentProperties().setProperty('readmeDigest', readmeDigest_());
   return sheet;
 }
 
