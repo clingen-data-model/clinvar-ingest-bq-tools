@@ -27,7 +27,8 @@ const CONFIG = {
   REBUILD_PROC: 'variation_tracker.vcep_discrepancy_report_rebuild',
   TABLE: { datasetId: 'variation_tracker', tableId: 'vcep_discrepancy_report' },
   VIEW: 'variation_tracker.vcep_discrepancy_report_cvc',
-  ORDER_BY: 'alert_priority, vcep_submitter, gene, variation_id, days_newer DESC',
+  // Report tab row order. other_scv last so ties always come back in the same order.
+  ORDER_BY: 'vcep_submitter, vcep_scv, other_submitter, other_scv',
 
   // true: the daily trigger refreshes stale data itself. false: it only updates the Status tab.
   AUTO_REFRESH: true,
@@ -43,6 +44,8 @@ const CONFIG = {
     STATUS: 'Status',
     LOG: 'Refresh Log',
     DROPPED: 'Dropped Reviews',
+    // Hidden. The curator columns as they were just before the last Report tab write.
+    BACKUP: 'Curator Notes Backup',
   },
 
   // The view's first columns: the CvC status of the other SCV, filled in at every load.
@@ -126,7 +129,8 @@ function menuRefresh() {
     const result = runRefresh_('menu', { force: true, status: status });
     ui.alert('Refresh complete',
       `The sheet now shows ClinVar release ${result.sheetRelease} (${result.sheetRows} rows).` +
-      (result.dropped ? `\n\n${result.dropped} reviewed row(s) left the report and were moved to "${CONFIG.TABS.DROPPED}".` : ''),
+      (result.dropped ? `\n\n${result.dropped} reviewed row(s) left the report and were moved to "${CONFIG.TABS.DROPPED}".` : '') +
+      (result.restored ? `\n\nNotes were restored on ${result.restored} row(s) that came back into the report.` : ''),
       ui.ButtonSet.OK);
   } catch (e) {
     ui.alert('Refresh failed', e.message + '\n\nSee the Refresh Log tab and Extensions > Apps Script > Executions.', ui.ButtonSet.OK);
@@ -274,11 +278,14 @@ function runRefresh_(source, options) {
       sheetRows: loaded.rows,
       viewFingerprint: loaded.fingerprint,
       dropped: loaded.dropped,
+      restored: loaded.restored,
     });
     writeStatus_(after, new Date());
     log_(source, status.action === 'none' ? 'reload (forced)' : status.action, after,
       (Date.now() - started) / 1000,
-      procMessage + `Loaded ${loaded.rows} rows.` + (loaded.dropped ? ` ${loaded.dropped} reviewed row(s) moved to ${CONFIG.TABS.DROPPED}.` : ''));
+      procMessage + `Loaded ${loaded.rows} rows.` +
+      (loaded.dropped ? ` ${loaded.dropped} reviewed row(s) moved to ${CONFIG.TABS.DROPPED}.` : '') +
+      (loaded.restored ? ` Notes restored on ${loaded.restored} returning row(s).` : ''));
     return after;
   } catch (e) {
     log_(source, 'error', status || {}, (Date.now() - started) / 1000, e.message);
@@ -311,23 +318,92 @@ function loadReport_() {
 
   const ss = SpreadsheetApp.getActive();
   const sheet = getOrCreateTab_(CONFIG.TABS.REPORT);
-  const previous = readCuratorInput_(sheet.getDataRange().getValues());
-  const built = buildReportRows_(fields, result.rows, previous.byKey);
+  const props = PropertiesService.getDocumentProperties();
+  // Display values, so a note reads back exactly as the curator sees it.
+  const previous = readCuratorInput_(sheet.getDataRange().getDisplayValues(), Boolean(getSheetState_().fingerprint));
+
+  // Notes that can come back: from a write that did not finish (the backup), and from
+  // pairs that left the report and have now returned (Dropped Reviews).
+  const restorable = readNotesByKey_(tabValues_(CONFIG.TABS.DROPPED));
+  if (props.getProperty('reportWriteInProgress')) {
+    readNotesByKey_(tabValues_(CONFIG.TABS.BACKUP)).forEach((v, k) => restorable.set(k, v));
+  }
+
+  const built = buildReportRows_(fields, result.rows, previous, restorable);
   if (built.dropped.length) archiveDropped_(previous.header, built.dropped);
 
+  backupCuratorInput_(previous.byKey);
+  props.setProperty('reportWriteInProgress', loadedAt.toISOString());
   writeReport_(ss, sheet, built.header, built.values, fields);
+  props.deleteProperty('reportWriteInProgress');
 
   const release = result.rows.length ? result.rows[0][iRelease] : getTableRelease_();
   setSheetState_({ release: release, loadedAt: loadedAt, rows: built.values.length, fingerprint: fingerprint });
-  return { release: release, loadedAt: loadedAt, rows: built.values.length, dropped: built.dropped.length, fingerprint: fingerprint };
+  return {
+    release: release, loadedAt: loadedAt, rows: built.values.length, fingerprint: fingerprint,
+    dropped: built.dropped.length, restored: built.restored,
+  };
+}
+
+/** All values of a tab, as displayed, or [] if the tab does not exist. */
+function tabValues_(name) {
+  const sheet = SpreadsheetApp.getActive().getSheetByName(name);
+  return sheet ? sheet.getDataRange().getDisplayValues() : [];
 }
 
 /**
- * Lays out the Report tab: the view's CVC_STATUS_COLUMNS, then CURATOR_COLUMNS (from
- * priorByKey, or blank), then the rest of the view. Returns the header, the cell
- * values, and the prior rows with curator input that are no longer in the report.
+ * Reads curator columns from a tab with vcep_scv, other_scv and CURATOR_COLUMNS headers
+ * (Dropped Reviews or the backup), keyed by SCV pair. Later rows win, and rows without
+ * curator input are skipped.
  */
-function buildReportRows_(fields, rows, priorByKey) {
+function readNotesByKey_(data) {
+  const byKey = new Map();
+  if (data.length < 2) return byKey;
+  const header = data[0];
+  const iVcep = header.indexOf('vcep_scv');
+  const iOther = header.indexOf('other_scv');
+  const curatorIdx = CONFIG.CURATOR_COLUMNS.map(c => header.indexOf(c));
+  if (iVcep < 0 || iOther < 0 || curatorIdx.some(i => i < 0)) return byKey;
+  for (let r = 1; r < data.length; r++) {
+    const curator = curatorIdx.map(i => data[r][i]);
+    if (curator.every(isBlank_)) continue;
+    byKey.set(reviewKey_(data[r][iVcep], data[r][iOther]), curator);
+  }
+  return byKey;
+}
+
+/** Overwrites the hidden backup tab with the curator input about to be rewritten. */
+function backupCuratorInput_(byKey) {
+  const ss = SpreadsheetApp.getActive();
+  let sheet = ss.getSheetByName(CONFIG.TABS.BACKUP);
+  if (!sheet) {
+    sheet = ss.insertSheet(CONFIG.TABS.BACKUP);
+    sheet.hideSheet();
+  }
+  sheet.clear();
+  const header = ['saved_at', 'vcep_scv', 'other_scv'].concat(CONFIG.CURATOR_COLUMNS);
+  const savedAt = new Date().toISOString();
+  const values = [header];
+  byKey.forEach((prior, key) => {
+    const scvs = key.split('|');
+    values.push([savedAt, scvs[0], scvs[1]].concat(prior.curator));
+  });
+  SpreadsheetApp.flush();
+  Sheets.Spreadsheets.Values.update({ values: values }, ss.getId(), `'${CONFIG.TABS.BACKUP}'!A1`, { valueInputOption: 'RAW' });
+}
+
+/**
+ * Lays out the Report tab: the view's CVC_STATUS_COLUMNS, then CURATOR_COLUMNS, then
+ * the rest of the view. Curator input comes from the previous Report tab, matched on
+ * the SCV pair. A pair that was not on the previous Report tab at all (it had dropped
+ * out and returned, or a write did not finish) gets its notes from restorable; a pair
+ * that was there with blank notes stays blank, so cleared notes do not come back.
+ * Returns the header, the cell values, the prior rows with curator input that are no
+ * longer in the report, and how many rows had notes restored.
+ */
+function buildReportRows_(fields, rows, previous, restorable) {
+  const priorByKey = previous.byKey;
+  const restore = restorable || new Map();
   const names = fields.map(f => f.name);
   const nLead = CONFIG.CVC_STATUS_COLUMNS.length;
   if (CONFIG.CVC_STATUS_COLUMNS.some((c, i) => names[i] !== c)) {
@@ -339,12 +415,20 @@ function buildReportRows_(fields, rows, priorByKey) {
 
   const blank = CONFIG.CURATOR_COLUMNS.map(() => '');
   const kept = new Set();
+  let restored = 0;
   const values = rows.map(r => {
     const key = reviewKey_(r[iVcep], r[iOther]);
     const prior = priorByKey.get(key);
-    if (prior) kept.add(key);
+    let curator = blank;
+    if (prior) {
+      kept.add(key);
+      curator = prior.curator;
+    } else if (!previous.keys.has(key) && restore.has(key)) {
+      curator = restore.get(key);
+      restored++;
+    }
     const cells = r.map((v, i) => toCell_(v, fields[i].type));
-    return cells.slice(0, nLead).concat(prior ? prior.curator : blank, cells.slice(nLead));
+    return cells.slice(0, nLead).concat(curator, cells.slice(nLead));
   });
 
   const dropped = [];
@@ -353,7 +437,7 @@ function buildReportRows_(fields, rows, priorByKey) {
   });
 
   const header = names.slice(0, nLead).concat(CONFIG.CURATOR_COLUMNS, names.slice(nLead));
-  return { header: header, values: values, dropped: dropped };
+  return { header: header, values: values, dropped: dropped, restored: restored };
 }
 
 function getTableRelease_() {
@@ -361,64 +445,101 @@ function getTableRelease_() {
 }
 
 /**
- * Reads curator columns from the Report tab's values, keyed by SCV pair. Only rows with
- * curator input are kept. A tab still in the legacy layout has its hand-typed
+ * Reads curator columns from the Report tab's values, keyed by SCV pair: byKey holds the
+ * rows with curator input, keys every pair on the tab. A tab still in the legacy layout
+ * (never loaded with curator_notes, i.e. !loadedInCurrentLayout) has its hand-typed
  * LEGACY_CURATOR_COLUMNS combined into the first curator column.
+ *
+ * Throws, before anything is written, when the tab has rows but its notes cannot be
+ * matched (a key or curator column was renamed or deleted), so they are never wiped.
  */
-function readCuratorInput_(data) {
+function readCuratorInput_(data, loadedInCurrentLayout) {
   const byKey = new Map();
-  if (data.length < 2) return { header: [], byKey: byKey };
+  const keys = new Set();
+  if (data.length < 2) return { header: data[0] || [], byKey: byKey, keys: keys };
 
   const header = data[0];
   const iVcep = header.indexOf('vcep_scv');
   const iOther = header.indexOf('other_scv');
-  if (iVcep < 0 || iOther < 0) return { header: header, byKey: byKey };
-
   const curatorIdx = CONFIG.CURATOR_COLUMNS.map(c => header.indexOf(c));
   const legacyIdx = CONFIG.LEGACY_CURATOR_COLUMNS.map(c => header.indexOf(c));
-  const isEmpty = v => v === '' || v === null || v === undefined;
-  let readRow;
-  if (curatorIdx.every(i => i >= 0)) {
-    readRow = row => curatorIdx.map(i => row[i]);
-  } else if (legacyIdx.every(i => i >= 0)) {
-    readRow = row => {
+  const missing = ['vcep_scv', 'other_scv'].concat(CONFIG.CURATOR_COLUMNS).filter(c => header.indexOf(c) < 0);
+  const legacy = !loadedInCurrentLayout && iVcep >= 0 && iOther >= 0 &&
+    curatorIdx.some(i => i < 0) && legacyIdx.every(i => i >= 0);
+  if (missing.length && !legacy) {
+    throw new Error(`The ${CONFIG.TABS.REPORT} tab has no ${missing.join(', ')} column, so curator notes ` +
+      `cannot be matched to their rows. Nothing was changed. Put the header${missing.length > 1 ? 's' : ''} back ` +
+      `(row 1, spelled exactly) and refresh again.`);
+  }
+
+  const readRow = legacy
+    ? row => {
       const parts = legacyIdx
         .map((i, k) => [CONFIG.LEGACY_CURATOR_COLUMNS[k], row[i]])
-        .filter(p => !isEmpty(p[1]) && String(p[1]).trim() !== '')
+        .filter(p => !isBlank_(p[1]))
         .map(p => `${p[0]}: ${p[1]}`);
       return [parts.join('; ')].concat(CONFIG.CURATOR_COLUMNS.slice(1).map(() => ''));
-    };
-  } else {
-    return { header: header, byKey: byKey };
-  }
+    }
+    : row => curatorIdx.map(i => row[i]);
 
   for (let r = 1; r < data.length; r++) {
     const row = data[r];
+    if (isBlank_(row[iVcep]) && isBlank_(row[iOther])) continue;
+    const key = reviewKey_(row[iVcep], row[iOther]);
+    keys.add(key);
     const curator = readRow(row);
-    if (curator.every(isEmpty)) continue;
-    byKey.set(reviewKey_(row[iVcep], row[iOther]), { curator: curator, row: row });
+    if (curator.every(isBlank_)) continue;
+    byKey.set(key, { curator: curator, row: row });
   }
-  return { header: header, byKey: byKey };
+  return { header: header, byKey: byKey, keys: keys };
 }
 
-/** Appends reviewed rows that left the report to the Dropped Reviews tab. */
+function isBlank_(v) {
+  return v === '' || v === null || v === undefined || String(v).trim() === '';
+}
+
+/**
+ * Appends reviewed rows that left the report to the Dropped Reviews tab. Values are
+ * placed by column name, and columns the tab lacks are added to its header, so rows
+ * from different Report layouts line up.
+ */
 function archiveDropped_(oldHeader, rows) {
   const ss = SpreadsheetApp.getActive();
   const tz = ss.getSpreadsheetTimeZone();
   let sheet = ss.getSheetByName(CONFIG.TABS.DROPPED);
-  const prefix = ['dropped_on', 'last_seen_release'];
   if (!sheet) {
     sheet = ss.insertSheet(CONFIG.TABS.DROPPED);
-    sheet.getRange(1, 1, 1, prefix.length + oldHeader.length)
-      .setValues([prefix.concat(oldHeader)]).setFontWeight('bold');
     sheet.setFrozenRows(1);
   }
+  const existing = sheet.getLastRow() ? sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0] : [];
   const today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
   const lastRelease = getSheetState_().release || '';
-  const values = rows.map(row =>
-    [today, lastRelease].concat(row.map(v => (v instanceof Date ? Utilities.formatDate(v, tz, 'yyyy-MM-dd') : v))));
+  const aligned = alignDroppedRows_(existing, oldHeader, rows, today, lastRelease);
+
+  if (aligned.header.length > sheet.getMaxColumns()) {
+    sheet.insertColumnsAfter(sheet.getMaxColumns(), aligned.header.length - sheet.getMaxColumns());
+  }
+  sheet.getRange(1, 1, 1, aligned.header.length).setValues([aligned.header]).setFontWeight('bold');
   SpreadsheetApp.flush();
-  Sheets.Spreadsheets.Values.append({ values: values }, ss.getId(), `'${CONFIG.TABS.DROPPED}'!A1`, { valueInputOption: 'RAW' });
+  Sheets.Spreadsheets.Values.append({ values: aligned.values }, ss.getId(), `'${CONFIG.TABS.DROPPED}'!A1`, { valueInputOption: 'RAW' });
+}
+
+/** Lays rows with oldHeader out under the Dropped Reviews header, extending it as needed. */
+function alignDroppedRows_(existingHeader, oldHeader, rows, today, lastRelease) {
+  const header = existingHeader.length ? existingHeader.slice() : ['dropped_on', 'last_seen_release'];
+  oldHeader.forEach(name => {
+    if (name !== '' && header.indexOf(name) < 0) header.push(name);
+  });
+  const values = rows.map(row => {
+    const out = header.map(() => '');
+    out[header.indexOf('dropped_on')] = today;
+    out[header.indexOf('last_seen_release')] = lastRelease;
+    oldHeader.forEach((name, i) => {
+      if (name !== '') out[header.indexOf(name)] = row[i];
+    });
+    return out;
+  });
+  return { header: header, values: values };
 }
 
 /**
@@ -427,6 +548,20 @@ function archiveDropped_(oldHeader, rows) {
  * turned into dates.
  */
 function writeReport_(ss, sheet, header, values, fields) {
+  // Anyone typing in the tab while it is rewritten gets a warning; their edit could be
+  // overwritten. Only added when the tab has no sheet protection of its own.
+  let guard = null;
+  if (!sheet.getProtections(SpreadsheetApp.ProtectionType.SHEET).length) {
+    guard = sheet.protect().setDescription('VCEP report refresh in progress').setWarningOnly(true);
+  }
+  try {
+    writeReportValues_(ss, sheet, header, values, fields);
+  } finally {
+    if (guard) guard.remove();
+  }
+}
+
+function writeReportValues_(ss, sheet, header, values, fields) {
   const filter = sheet.getFilter();
   if (filter) filter.remove();
   sheet.clear();
@@ -859,8 +994,9 @@ function readmeRows_() {
     row(['<action> – on a later SCV version', 'Only with a "Report as of date": the annotation is on a newer version than that release has.']),
     p('cvc_review_notes holds the reason, the curator\'s notes, who annotated which version and when, the review, and the batch.'),
     p('curator_notes (yellow, column C) is for you. It is the only column kept when the report is refreshed, matched on the VCEP and other SCV accessions (ignoring version). Anything typed in other columns is overwritten at the next refresh. Notes typed into columns A and B before they were filled in automatically were moved here.'),
-    p(`If a row you filled in is no longer in the report after a refresh (for example, a submitter updated their classification), the old row is moved to the ${CONFIG.TABS.DROPPED} tab with the date it dropped out.`),
-    p('Sorting and filtering the Report tab is fine; your entries follow their rows.'),
+    p(`If a row you filled in is no longer in the report after a refresh (for example, a submitter updated their classification), the old row is moved to the ${CONFIG.TABS.DROPPED} tab with the date it dropped out. If that pair comes back in a later release, your note comes back with it.`),
+    p('Notes follow the VCEP SCV and other SCV pair, not the row position: sorting, filtering, new releases, and new SCV versions do not move them to another row. Do not rename or delete the curator_notes, vcep_scv or other_scv headers; a refresh stops with an error rather than lose notes if you do.'),
+    p('Rows are listed by VCEP submitter, then VCEP SCV, then other submitter.'),
     p(''),
 
     row(['Keeping it current'], 'h'),

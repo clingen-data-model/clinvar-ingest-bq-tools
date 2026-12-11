@@ -36,6 +36,29 @@ release already matches, so calling it is always safe.
   `CONFIG.CURATOR_COLUMNS`.
 - The rest come from the view.
 
+Rows are sorted by `vcep_submitter`, `vcep_scv`, `other_submitter`, `other_scv`
+(`CONFIG.ORDER_BY`).
+
+### How curator notes are kept
+
+- **Matching.** Notes follow the (VCEP SCV, other SCV) accession pair, version ignored,
+  never the row position. Sorting or filtering the tab, a new release, row order from
+  BigQuery, new SCV versions and reclassifications do not move a note to another row.
+- **Pairs that leave and return.** A pair with notes that drops out goes to **Dropped
+  Reviews**. If it comes back in a later release, its latest note there is restored. A
+  pair that stayed on the tab with its note cleared is not refilled.
+- **Dropped Reviews columns** are matched by name, and missing columns are added to its
+  header, so rows from different Report layouts line up.
+- **Broken headers.** If the Report tab has rows but no `vcep_scv`, `other_scv` or
+  `curator_notes` header, the refresh stops with an error before writing anything.
+- **Interrupted writes.** Before each write, the notes are saved to the hidden **Curator
+  Notes Backup** tab, and the `reportWriteInProgress` document property is set until the
+  write finishes. If a write dies part way, the next refresh restores notes from the
+  backup for pairs missing from the tab.
+- **Edits during a refresh.** While the tab is rewritten (a few seconds), a warning-only
+  protection makes anyone typing in it confirm first, since the write may overwrite the
+  edit. It is skipped if the tab already has a sheet protection.
+
 Before #59, A and B were typed by hand. The first load of a Report tab still in that
 layout (no `curator_notes` column) carries their contents into `curator_notes` as
 `cvc_review_status: …; cvc_review_notes: …`.
