@@ -36,6 +36,41 @@ release already matches, so calling it is always safe.
   `CONFIG.CURATOR_COLUMNS`.
 - The rest come from the view.
 
+Rows are sorted by `vcep_submitter`, `vcep_scv`, `other_submitter`, `other_scv`
+(`CONFIG.ORDER_BY`).
+
+### How curator notes are kept
+
+The sheet's **README** tab explains this for curators in the section "Your notes
+(curator_notes, column C)": a table of what happens to a note in each situation. That
+text is in `readmeRows_()` in `Code.js`. Keep it and this list in step.
+
+- **Storage.** Notes live only in the sheet, not in BigQuery or the CvC tool. Google
+  Sheets version history is the only record beyond Dropped Reviews and the backup tab.
+- **Carry-over.** Because the key ignores versions, a note carries over when either SCV
+  gets a new version, even if its classification or evidence changed. That is
+  deliberate: the curator sees their earlier note next to the new data.
+- **One note per row.** A pair is (VCEP SCV, other SCV), so an other SCV that conflicts
+  with two VCEP SCVs has two rows and two independent notes.
+
+- **Matching.** Notes follow the (VCEP SCV, other SCV) accession pair, version ignored,
+  never the row position. Sorting or filtering the tab, a new release, row order from
+  BigQuery, new SCV versions and reclassifications do not move a note to another row.
+- **Pairs that leave and return.** A pair with notes that drops out goes to **Dropped
+  Reviews**. If it comes back in a later release, its latest note there is restored. A
+  pair that stayed on the tab with its note cleared is not refilled.
+- **Dropped Reviews columns** are matched by name, and missing columns are added to its
+  header, so rows from different Report layouts line up.
+- **Broken headers.** If the Report tab has rows but no `vcep_scv`, `other_scv` or
+  `curator_notes` header, the refresh stops with an error before writing anything.
+- **Interrupted writes.** Before each write, the notes are saved to the hidden **Curator
+  Notes Backup** tab, and the `reportWriteInProgress` document property is set until the
+  write finishes. If a write dies part way, the next refresh restores notes from the
+  backup for pairs missing from the tab.
+- **Edits during a refresh.** While the tab is rewritten (a few seconds), a warning-only
+  protection makes anyone typing in it confirm first, since the write may overwrite the
+  edit. It is skipped if the tab already has a sheet protection.
+
 Before #59, A and B were typed by hand. The first load of a Report tab still in that
 layout (no `curator_notes` column) carries their contents into `curator_notes` as
 `cvc_review_status: …; cvc_review_notes: …`.
@@ -49,6 +84,11 @@ cd scripts/custom-reports/vcep-discrepancy-sheet
 clasp push -f        # after editing Code.js or appsscript.json
 clasp open           # opens the script editor
 ```
+
+The README tab is rewritten automatically when the sheet is opened, or after a
+refresh, if its text in `readmeRows_()` changed since it was last written (an MD5 of
+the rows is kept in the `readmeDigest` document property). After a `clasp push`,
+reloading the sheet in the browser is enough.
 
 First use in the sheet: reload the page, then **VCEP Report > Set up / reset README and
 Status tabs** (this asks for authorization once), and accept the offer to load the report.
