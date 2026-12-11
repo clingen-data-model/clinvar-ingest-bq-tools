@@ -1,7 +1,72 @@
 # Custom ClinVar Reports
 
 Standalone reports that are **not** part of the automated `variation_tracker` rebuild
-pipeline. Each produces a snapshot table for one ClinVar release.
+pipeline. Each reports on one ClinVar release; most write a snapshot table.
+
+## Illumina Discrepancy Report
+
+`illumina-discrepancy-report.sql` — classification discrepancies between **Illumina
+Laboratory Services** (submitter `504895`,
+<https://www.ncbi.nlm.nih.gov/clinvar/submitters/504895/>) and other submitters'
+**newer, ≥ 1-star** germline pathogenicity classifications.
+
+It reuses the exact alert-type logic of the automated **Ambry Genetics** tracker report
+(`variation_tracker` report `RPT083`) but is standalone: it does not add a
+`report` / `report_submitter` row and does not run the full temporal engine.
+
+### Discrepancy categories (`alert_type` / `alert_priority`)
+
+| # | alert_type | Illumina | Other submitter (newer, ≥1★) |
+|---|-----------|----------|------------------------------|
+| 1 | P/LP vs Newer VUS/B/LB | P/LP | VUS or B/LB |
+| 2 | VUS vs Newer P/LP | VUS | P/LP |
+| 3 | VUS vs Newer B/LB | VUS | B/LB |
+| 4 | B/LB vs Newer P/LP | B/LB | P/LP |
+| 5 | B/LB vs Newer VUS | B/LB | VUS |
+
+### Rules
+
+- Scope: `statement_type = 'GermlineClassification'`, `proposition_type = 'path'`.
+- Tiers via `clinsig_type`: `0 = B/LB`, `1 = VUS`, `2 = P/LP`.
+- **"At least one star"**: the *other* submitter's SCV must be `rank >= 1`. Illumina's
+  own SCV may be any star but is never flagged (`rank = -3`). (Only ~10 of Illumina's
+  ~178k SCVs are 0-star, so in practice both sides are ≥1★.)
+- **"Newer"**: `other.last_evaluated >= illumina.last_evaluated` (matches the Ambry
+  engine's `>= 0` last-eval-age rule; rows with a NULL `last_evaluated` are excluded).
+- Grain: one row per (Illumina SCV × conflicting other-submitter SCV).
+
+### Output columns
+
+`release_date`, `alert_type`, `alert_priority`, `gene`, `variation_id`, `variant_name`,
+`vcv`, `clinvar_link`, and paired `illumina_*` / `other_*` fields
+(`classification`, `tier`, `stars`, `review_status`, `last_evaluated`, `scv`), plus
+`days_newer` (days the other submitter's evaluation is newer than Illumina's).
+
+### Run / refresh
+
+```bash
+# Rebuild the snapshot for the current release (CREATE OR REPLACE):
+bq query --nouse_legacy_sql < illumina-discrepancy-report.sql
+
+# Export for a Google Sheet (Ambry "Alerts"-tab style):
+bq query --nouse_legacy_sql --format=csv --max_rows=200000 \
+  'SELECT * FROM `variation_tracker.illumina_discrepancy_report`
+   ORDER BY alert_priority, gene, variation_id, days_newer DESC' > illumina_report.csv
+```
+
+Output table: `variation_tracker.illumina_discrepancy_report`.
+
+## Somatic Top Submitters
+
+`somatic-top-submitters.sql` — the top 10 submitters of somatic SCVs
+(`SomaticClinicalImpact` and `OncogenicityClassification`) in one release, with their
+distinct SCV count and percent of all somatic SCVs, plus an "All Other Submitters (N)"
+row. Counts every somatic SCV regardless of star rating. It returns rows and writes no
+table. The release is pinned by the `DATE` literal in `params` (2026-10-04).
+
+```bash
+bq query --nouse_legacy_sql --format=csv < somatic-top-submitters.sql > somatic_top_submitters.csv
+```
 
 ## VCEP Discrepancy Report
 
