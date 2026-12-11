@@ -47,6 +47,15 @@ covers every expert panel, including ones with no tracker report (e.g. ENIGMA).
   `other_cvc_curator` — the most recent CvC annotation on the other SCV (any version), so
   pairs that have already been reviewed are visible. These come from the view, not the
   table.
+- `cvc_review_status`, `cvc_review_notes` — the view's first two columns
+  ([#59](https://github.com/clingen-data-model/clinvar-ingest-bq-tools/issues/59)). The
+  status is the annotation's action and where it stands, from a fixed set of values:
+  `not annotated`, `<action> – awaiting review`, `<action> – submitted`, `no change`,
+  `<action> – reviewed, not submitted`, `<action> – review: Fixed|Archive`,
+  `<action> – outdated, SCV updated since` (annotated an older version of the other SCV
+  than the report has) and `<action> – on a later SCV version` (only for a past
+  release). The notes hold the reason, curator notes, annotated version, date and
+  curator, the review, and the batch, separated by ` | `.
 
 ### Objects
 
@@ -56,8 +65,9 @@ covers every expert panel, including ones with no tracker report (e.g. ENIGMA).
   Otherwise it skips the rebuild. Returns one row: `requested_date`, `target_release`,
   `previous_release`, `action` (`rebuilt` | `skipped`).
 - `variation_tracker.vcep_discrepancy_report` — the snapshot for one release.
-- `variation_tracker.vcep_discrepancy_report_cvc` — view: the table plus the `other_cvc_*`
-  columns, joined at query time so CvC annotations are current without a rebuild.
+- `variation_tracker.vcep_discrepancy_report_cvc` — view: `cvc_review_status`,
+  `cvc_review_notes`, the table, and the `other_cvc_*` columns, joined at query time so
+  CvC annotations, reviews and submissions are current without a rebuild.
   (Re)created by each procedure call. Read this one.
 
 Deploying the file (CI runs it on merge) only defines the procedure; it builds nothing.

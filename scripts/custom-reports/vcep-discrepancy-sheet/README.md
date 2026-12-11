@@ -17,18 +17,28 @@ whether the data is stale.
 |---|---|
 | The table doesn't exist, or its `release_date` differs from the target release (`release_on(<Report as of date> or today)`) | **rebuild**: `CALL variation_tracker.vcep_discrepancy_report_rebuild(<date or NULL>)`, then reload |
 | The sheet's release differs from the table's | **reload** |
-| `MAX(annotated_on)` in `clinvar_curator.cvc_annotations("LATEST")` is later than the sheet's load time | **reload** (the `_cvc` view joins annotations live) |
+| A fingerprint of the view (`BIT_XOR(FARM_FINGERPRINT(TO_JSON_STRING(row)))`) differs from the one taken when the sheet was loaded | **reload** (the `_cvc` view joins CvC annotations, reviews and submissions live) |
 
-The sheet's release, load time and row count are stored in document properties and
-shown on the Status tab. The procedure also skips the rebuild on its own when the
+The sheet's release, load time, row count and view fingerprint are stored in document
+properties; all but the fingerprint are shown on the Status tab. Every refresh, a
+reload included, calls the procedure first, so a redeployed view takes effect. The procedure also skips the rebuild on its own when the
 release already matches, so calling it is always safe.
 
-## Curator columns
+## Report columns
 
-`cvc_review_status` and `cvc_review_notes` are kept across reloads, keyed by the VCEP and
-other SCV accessions without version. Rows with curator input that drop out of the
-report are appended to a **Dropped Reviews** tab. Change the columns in
-`CONFIG.CURATOR_COLUMNS`.
+- **A, B — `cvc_review_status`, `cvc_review_notes`** (blue): filled in from the view at
+  every load ([#59](https://github.com/clingen-data-model/clinvar-ingest-bq-tools/issues/59)):
+  the latest CvC annotation on the other SCV and where it stands. Set in
+  `CONFIG.CVC_STATUS_COLUMNS`; the view must return them first.
+- **C — `curator_notes`** (yellow): typed by curators and kept across reloads, keyed by
+  the VCEP and other SCV accessions without version. Rows with curator input that drop
+  out of the report are appended to a **Dropped Reviews** tab. Set in
+  `CONFIG.CURATOR_COLUMNS`.
+- The rest come from the view.
+
+Before #59, A and B were typed by hand. The first load of a Report tab still in that
+layout (no `curator_notes` column) carries their contents into `curator_notes` as
+`cvc_review_status: …; cvc_review_notes: …`.
 
 ## Setup
 
