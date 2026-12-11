@@ -41,6 +41,18 @@ Rows are sorted by `vcep_submitter`, `vcep_scv`, `other_submitter`, `other_scv`
 
 ### How curator notes are kept
 
+The sheet's **README** tab explains this for curators in the section "Your notes
+(curator_notes, column C)": a table of what happens to a note in each situation. That
+text is in `readmeRows_()` in `Code.js`. Keep it and this list in step.
+
+- **Storage.** Notes live only in the sheet, not in BigQuery or the CvC tool. Google
+  Sheets version history is the only record beyond Dropped Reviews and the backup tab.
+- **Carry-over.** Because the key ignores versions, a note carries over when either SCV
+  gets a new version, even if its classification or evidence changed. That is
+  deliberate: the curator sees their earlier note next to the new data.
+- **One note per row.** A pair is (VCEP SCV, other SCV), so an other SCV that conflicts
+  with two VCEP SCVs has two rows and two independent notes.
+
 - **Matching.** Notes follow the (VCEP SCV, other SCV) accession pair, version ignored,
   never the row position. Sorting or filtering the tab, a new release, row order from
   BigQuery, new SCV versions and reclassifications do not move a note to another row.
