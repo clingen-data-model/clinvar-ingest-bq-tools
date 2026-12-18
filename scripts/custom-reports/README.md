@@ -128,16 +128,31 @@ covers every expert panel, including ones with no tracker report (e.g. ENIGMA).
   (NULL = today) to the ClinVar release in effect on that date and recreates the table
   **only** when that release differs from the one the table holds, older or newer.
   Otherwise it skips the rebuild. Returns one row: `requested_date`, `target_release`,
-  `previous_release`, `action` (`rebuilt` | `skipped`).
+  `previous_release`, `action` (`rebuilt` | `skipped`), `reason`, `view_action`
+  (`recreated` | `unchanged`).
 - `variation_tracker.vcep_discrepancy_report` — the snapshot for one release.
 - `variation_tracker.vcep_discrepancy_report_cvc` — view: `cvc_review_status`,
   `cvc_review_notes`, the table, and the `other_cvc_*` columns, joined at query time so
   CvC annotations, reviews and submissions are current without a rebuild.
-  (Re)created by each procedure call. Read this one.
+  Created by the procedure when it is missing, its definition changed or the table was
+  rebuilt; otherwise left alone, so a call that changes nothing writes nothing. Read this
+  one.
 
 Deploying the file (CI runs it on merge) only defines the procedure; it builds nothing.
 
-### Run / refresh
+### Who rebuilds it
+
+The clinvar-ingest pipeline, after it processes each ClinVar release:
+`clinvar_ingest.tracker_report_update_release(<release dataset>)` ends by calling the
+rebuild procedure with that release's date. It only moves the report forward, and it
+catches the procedure's errors (returned as a `WARNING:` row) so they cannot stop the
+rest of the pipeline. The CvC sheet only reloads the view and never rebuilds, so
+curators need read access only.
+
+### Run by hand
+
+Needs write access to `variation_tracker`. A build for a past release changes the one
+shared table that the sheet shows, until the next pipeline run moves it forward again.
 
 ```bash
 # Build or update for the latest release (skips if the table already holds it):
@@ -149,7 +164,7 @@ bq query --nouse_legacy_sql 'CALL `variation_tracker.vcep_discrepancy_report_reb
 # Export to CSV:
 bq query --nouse_legacy_sql --format=csv --max_rows=200000 \
   'SELECT * FROM `variation_tracker.vcep_discrepancy_report_cvc`
-   ORDER BY alert_priority, vcep_submitter, gene, variation_id, days_newer DESC' > vcep_discrepancy_report.csv
+   ORDER BY vcep_submitter, vcep_scv, other_submitter, other_scv' > vcep_discrepancy_report.csv
 ```
 
 ### Google Sheet

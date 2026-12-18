@@ -9,13 +9,15 @@
  * Deploy this script with clasp from scripts/custom-reports/vcep-discrepancy-sheet/
  * (see README.md there).
  *
- * Staleness has two levels:
- *   rebuild  The BigQuery table holds a different ClinVar release from the one the
- *            sheet should show (the latest, or the release in effect on the Status
- *            tab's "Report as of date"). Calls the rebuild procedure, then reloads.
- *   reload   The table is right but the sheet is behind it, or the CvC columns in the
- *            view (annotations, reviews, submissions, joined live) no longer match what
- *            the sheet loaded. Reloads only.
+ * This script never writes to BigQuery, so anyone with read access can refresh. The
+ * report table is rebuilt for each new ClinVar release by the clinvar-ingest pipeline:
+ * clinvar_ingest.tracker_report_update_release calls
+ * variation_tracker.vcep_discrepancy_report_rebuild after it processes a release.
+ *
+ * A reload is needed when the sheet shows a different release from the table, or the
+ * CvC columns in the view (annotations, reviews, submissions, joined live) no longer
+ * match what the sheet loaded. When a newer release is in BigQuery than the table
+ * holds, the Status tab says so; only the pipeline can catch the table up.
  *
  * Report columns: A and B (cvc_review_status, cvc_review_notes) come from the view, C
  * (curator_notes) is typed by curators and kept across reloads, and the rest come
@@ -24,7 +26,6 @@
 
 const CONFIG = {
   PROJECT_ID: 'clingen-dev',
-  REBUILD_PROC: 'variation_tracker.vcep_discrepancy_report_rebuild',
   TABLE: { datasetId: 'variation_tracker', tableId: 'vcep_discrepancy_report' },
   VIEW: 'variation_tracker.vcep_discrepancy_report_cvc',
   // Report tab row order. other_scv last so ties always come back in the same order.
@@ -60,19 +61,21 @@ const CONFIG = {
   LEGACY_CURATOR_COLUMNS: ['cvc_review_status', 'cvc_review_notes'],
 };
 
-// Status tab layout: label in column A, value in B, detail in C.
+// Status tab layout: label in column A, value in B, detail in C. Change STATUS_LAYOUT
+// whenever the rows change, so an existing Status tab is rebuilt instead of getting
+// values next to the wrong labels.
+const STATUS_LAYOUT = 'v2: no "Report as of date"; table rebuilt by the pipeline';
 const STATUS_ROWS = {
-  asOf: 2,
-  needed: 4,
-  targetRelease: 5,
-  tableRelease: 6,
-  tableBuiltAt: 7,
-  sheetRelease: 8,
-  sheetLoadedAt: 9,
-  sheetRows: 10,
-  latestCvc: 11,
-  lastChecked: 12,
-  dailyCheck: 13,
+  needed: 2,
+  latestRelease: 4,
+  tableRelease: 5,
+  tableBuiltAt: 6,
+  sheetRelease: 7,
+  sheetLoadedAt: 8,
+  sheetRows: 9,
+  latestCvc: 10,
+  lastChecked: 11,
+  dailyCheck: 12,
 };
 
 
@@ -103,8 +106,9 @@ function onOpen() {
 
   try {
     updateReadmeIfChanged_();
+    if (PropertiesService.getDocumentProperties().getProperty('statusLayout') !== STATUS_LAYOUT) setupStatusTab_();
   } catch (e) {
-    // Viewers without edit access cannot rewrite the tab; the next editor's open will.
+    // Viewers without edit access cannot rewrite the tabs; the next editor's open will.
   }
 }
 
@@ -128,10 +132,10 @@ function menuRefresh() {
     const status = checkRefreshStatus();
     const question = status.action === 'none'
       ? describeStatus_(status) + '\n\nReload the sheet anyway?'
-      : describeStatus_(status) + '\n\nThis takes 1–3 minutes. Continue?';
+      : describeStatus_(status) + '\n\nThis takes about a minute. Continue?';
     if (ui.alert('Refresh VCEP report', question, ui.ButtonSet.YES_NO) !== ui.Button.YES) return;
 
-    ss.toast('Refreshing… this takes 1–3 minutes.', 'VCEP Report', 180);
+    ss.toast('Refreshing… this takes about a minute.', 'VCEP Report', 180);
     const result = runRefresh_('menu', { force: true, status: status });
     ui.alert('Refresh complete',
       `The sheet now shows ClinVar release ${result.sheetRelease} (${result.sheetRows} rows).` +
@@ -159,34 +163,25 @@ function scheduledCheck() {
 // ============================================================================
 
 /**
- * Works out whether the sheet needs a rebuild, a reload, or nothing, and records the
- * answer on the Status tab.
- * @returns {{action: string, reasons: string[], asOf: ?string, targetRelease: string,
+ * Works out whether the sheet needs a reload, and records the answer on the Status tab.
+ * @returns {{action: string, reasons: string[], notes: string[], latestRelease: string,
  *   tableExists: boolean, tableRelease: ?string, tableBuiltAt: ?Date,
  *   latestCvcAnnotation: ?Date, sheetRelease: ?string, sheetLoadedAt: ?Date, sheetRows: ?number}}
  */
 function checkRefreshStatus() {
-  const asOf = getAsOfDate_();
   const table = getTableInfo_();
   const tableRef = `${CONFIG.PROJECT_ID}.${CONFIG.TABLE.datasetId}.${CONFIG.TABLE.tableId}`;
   const row = queryObjects_(`
     SELECT
-      CAST((SELECT release_date FROM \`clinvar_ingest.release_on\`(IFNULL(${dateSql_(asOf)}, CURRENT_DATE()))) AS STRING) AS target_release,
+      CAST((SELECT release_date FROM \`clinvar_ingest.release_on\`(CURRENT_DATE())) AS STRING) AS latest_release,
       ${table.exists ? `(SELECT CAST(MAX(release_date) AS STRING) FROM \`${tableRef}\`)` : 'CAST(NULL AS STRING)'} AS table_release,
       (SELECT FORMAT_TIMESTAMP('%FT%H:%M:%E3SZ', MAX(annotated_on)) FROM \`clinvar_curator.cvc_annotations\`("LATEST")) AS latest_cvc_annotation,
       ${table.exists ? `(${viewFingerprintSql_()})` : 'CAST(NULL AS STRING)'} AS view_fingerprint
   `)[0];
 
-  if (!row.target_release) {
-    throw new Error(`No ClinVar release on or before ${asOf || 'today'}.`);
-  }
-
   const sheet = getSheetState_();
-  const status = {
-    action: 'none',
-    reasons: [],
-    asOf: asOf,
-    targetRelease: row.target_release,
+  const status = decideStatus_({
+    latestRelease: row.latest_release,
     tableExists: table.exists,
     tableRelease: row.table_release,
     tableBuiltAt: table.builtAt,
@@ -195,41 +190,51 @@ function checkRefreshStatus() {
     sheetLoadedAt: sheet.loadedAt,
     sheetRows: sheet.rows,
     viewFingerprint: row.view_fingerprint,
-  };
-
-  const wanted = asOf ? `the release in effect on ${asOf}` : 'the latest release';
-  if (!table.exists) {
-    status.action = 'rebuild';
-    status.reasons.push(`The BigQuery table has not been built yet; ${wanted} is ${status.targetRelease}.`);
-  } else if (status.tableRelease !== status.targetRelease) {
-    status.action = 'rebuild';
-    status.reasons.push(`The BigQuery table holds release ${status.tableRelease}; ${wanted} is ${status.targetRelease}.`);
-  } else if (status.sheetRelease !== status.tableRelease) {
-    status.action = 'reload';
-    status.reasons.push(status.sheetRelease
-      ? `The sheet shows release ${status.sheetRelease}; the BigQuery table holds ${status.tableRelease}.`
-      : `The sheet has not been loaded yet; the BigQuery table holds release ${status.tableRelease}.`);
-  } else if (status.viewFingerprint !== sheet.fingerprint) {
-    status.action = 'reload';
-    status.reasons.push(sheet.fingerprint
-      ? 'CvC annotations, reviews or submissions changed since the sheet was loaded.'
-      : 'The sheet was loaded before the CvC review columns were filled in automatically.');
-  }
+  }, sheet.fingerprint);
 
   writeStatus_(status, new Date());
   return status;
 }
 
-function describeStatus_(status) {
-  if (status.action === 'none') {
-    return `Up to date: the sheet shows ClinVar release ${status.sheetRelease}` +
-      (status.asOf ? ` (report as of ${status.asOf})` : ' (latest)') +
-      ` and its CvC review columns match BigQuery (loaded ${formatTime_(status.sheetLoadedAt)}).`;
+/**
+ * Sets action ('none' | 'reload' | 'unavailable'), reasons and notes on a status built
+ * from BigQuery and the sheet's stored state. Pure, so it can be tested off-Sheets.
+ */
+function decideStatus_(status, sheetFingerprint) {
+  status.action = 'none';
+  status.reasons = [];
+  status.notes = [];
+  if (!status.tableExists) {
+    status.action = 'unavailable';
+    status.reasons.push('The report table has not been built in BigQuery yet. The clinvar-ingest pipeline builds it after it processes a ClinVar release.');
+    return status;
   }
-  const what = status.action === 'rebuild'
-    ? 'Rebuild the BigQuery table, then reload the sheet.'
-    : 'Reload the sheet from BigQuery.';
-  return status.reasons.join(' ') + ' ' + what;
+  if (status.latestRelease && status.tableRelease && status.tableRelease < status.latestRelease) {
+    status.notes.push(`ClinVar release ${status.latestRelease} is in BigQuery, but the report table still holds ${status.tableRelease}. ` +
+      'The clinvar-ingest pipeline rebuilds the table when it finishes processing that release; a refresh cannot.');
+  }
+  if (status.sheetRelease !== status.tableRelease) {
+    status.action = 'reload';
+    status.reasons.push(status.sheetRelease
+      ? `The sheet shows release ${status.sheetRelease}; the report table holds ${status.tableRelease}.`
+      : `The sheet has not been loaded yet; the report table holds release ${status.tableRelease}.`);
+  } else if (status.viewFingerprint !== sheetFingerprint) {
+    status.action = 'reload';
+    status.reasons.push(sheetFingerprint
+      ? 'CvC annotations, reviews or submissions changed since the sheet was loaded.'
+      : 'The sheet was loaded before the CvC review columns were filled in automatically.');
+  }
+  return status;
+}
+
+function describeStatus_(status) {
+  const notes = status.notes && status.notes.length ? '\n\n' + status.notes.join(' ') : '';
+  if (status.action === 'none') {
+    return `Up to date: the sheet shows ClinVar release ${status.sheetRelease} and its CvC review columns ` +
+      `match BigQuery (loaded ${formatTime_(status.sheetLoadedAt)}).` + notes;
+  }
+  if (status.action === 'unavailable') return status.reasons.join(' ');
+  return status.reasons.join(' ') + ' Reload the sheet from BigQuery.' + notes;
 }
 
 
@@ -246,8 +251,8 @@ function viewFingerprintSql_() {
 }
 
 /**
- * Brings the sheet up to date: rebuilds the BigQuery table if needed, then reloads the
- * Report tab. With force, reloads even when nothing is stale.
+ * Brings the sheet up to date by reloading the Report tab from the view. Never writes to
+ * BigQuery. With force, reloads even when nothing is stale.
  */
 function runRefresh_(source, options) {
   const opts = options || {};
@@ -259,18 +264,11 @@ function runRefresh_(source, options) {
   let status = opts.status;
   try {
     if (!status) status = checkRefreshStatus();
+    if (status.action === 'unavailable') throw new Error(describeStatus_(status));
     if (status.action === 'none' && !opts.force) {
       log_(source, 'skipped (up to date)', status, null, describeStatus_(status));
       return status;
     }
-
-    // Every refresh calls the procedure, a reload too: it skips the table cheaply when
-    // it is current, rebuilds it when its definition changed (which this script cannot
-    // see), and always recreates the view, so a redeployed view takes effect.
-    const proc = callRebuild_(status.asOf);
-    const procMessage = proc
-      ? `Procedure ${proc.action}: ${proc.previous_release || 'none'} → ${proc.target_release}. `
-      : 'Procedure ran. ';
 
     const loaded = loadReport_();
     const after = Object.assign({}, status, {
@@ -286,10 +284,11 @@ function runRefresh_(source, options) {
       dropped: loaded.dropped,
       restored: loaded.restored,
     });
+    decideStatus_(after, loaded.fingerprint);
     writeStatus_(after, new Date());
     log_(source, status.action === 'none' ? 'reload (forced)' : status.action, after,
       (Date.now() - started) / 1000,
-      procMessage + `Loaded ${loaded.rows} rows.` +
+      `Loaded ${loaded.rows} rows.` +
       (loaded.dropped ? ` ${loaded.dropped} reviewed row(s) moved to ${CONFIG.TABS.DROPPED}.` : '') +
       (loaded.restored ? ` Notes restored on ${loaded.restored} returning row(s).` : ''));
     updateReadmeIfChanged_();
@@ -299,17 +298,6 @@ function runRefresh_(source, options) {
     throw e;
   } finally {
     lock.releaseLock();
-  }
-}
-
-/** Calls the rebuild procedure and returns its result row, or null if it can't be read. */
-function callRebuild_(asOf) {
-  const job = runJob_(`CALL \`${CONFIG.REBUILD_PROC}\`(${dateSql_(asOf)})`);
-  try {
-    return readResults_(job).objects[0] || null;
-  } catch (e) {
-    console.log('Could not read the procedure result: ' + e.message);
-    return null;
   }
 }
 
@@ -714,9 +702,6 @@ function getTableInfo_() {
   }
 }
 
-function dateSql_(ymd) {
-  return ymd ? `DATE '${ymd}'` : 'CAST(NULL AS DATE)';
-}
 
 
 // ============================================================================
@@ -742,34 +727,23 @@ function setSheetState_(state) {
   });
 }
 
-/** Reads the Status tab's "Report as of date". Returns 'YYYY-MM-DD' or null for the latest release. */
-function getAsOfDate_() {
-  const sheet = SpreadsheetApp.getActive().getSheetByName(CONFIG.TABS.STATUS);
-  if (!sheet) return null;
-  const v = sheet.getRange(STATUS_ROWS.asOf, 2).getValue();
-  if (v === '' || v === null) return null;
-  if (v instanceof Date) {
-    return Utilities.formatDate(v, SpreadsheetApp.getActive().getSpreadsheetTimeZone(), 'yyyy-MM-dd');
-  }
-  const s = String(v).trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
-  throw new Error(`"Report as of date" on the ${CONFIG.TABS.STATUS} tab must be a date (YYYY-MM-DD) or blank; found "${s}".`);
-}
-
 function writeStatus_(status, checkedAt) {
-  const sheet = SpreadsheetApp.getActive().getSheetByName(CONFIG.TABS.STATUS) || setupStatusTab_();
+  const existing = SpreadsheetApp.getActive().getSheetByName(CONFIG.TABS.STATUS);
+  const sheet = existing && PropertiesService.getDocumentProperties().getProperty('statusLayout') === STATUS_LAYOUT
+    ? existing : setupStatusTab_();
   const needed = {
     none: ['No: up to date', '#d9ead3'],
     reload: ['Yes: reload the sheet', '#fff2cc'],
-    rebuild: ['Yes: rebuild in BigQuery, then reload', '#fce5cd'],
+    unavailable: ['No data: report table not built yet', '#f4cccc'],
   }[status.action];
   const set = (key, value, detail) => {
     sheet.getRange(STATUS_ROWS[key], 2, 1, 2).setValues([[value === null || value === undefined ? '' : value, detail || '']]);
   };
   set('needed', needed[0], status.reasons.join(' '));
   sheet.getRange(STATUS_ROWS.needed, 2).setBackground(needed[1]);
-  set('targetRelease', status.targetRelease, status.asOf ? `release in effect on ${status.asOf}` : 'latest release in BigQuery');
-  set('tableRelease', status.tableExists ? status.tableRelease : 'table not built');
+  set('latestRelease', status.latestRelease);
+  set('tableRelease', status.tableExists ? status.tableRelease : 'not built yet',
+    (status.notes || []).join(' ') || 'Rebuilt by the clinvar-ingest pipeline after it processes each ClinVar release.');
   set('tableBuiltAt', formatTime_(status.tableBuiltAt));
   set('sheetRelease', status.sheetRelease || 'not loaded');
   set('sheetLoadedAt', formatTime_(status.sheetLoadedAt));
@@ -788,7 +762,7 @@ function log_(source, action, status, seconds, message) {
   let sheet = ss.getSheetByName(CONFIG.TABS.LOG);
   if (!sheet) {
     sheet = ss.insertSheet(CONFIG.TABS.LOG);
-    sheet.appendRow(['timestamp', 'user', 'source', 'action', 'target_release', 'sheet_release', 'rows', 'seconds', 'message']);
+    sheet.appendRow(['timestamp', 'user', 'source', 'action', 'table_release', 'sheet_release', 'rows', 'seconds', 'message']);
     sheet.getRange(1, 1, 1, 9).setFontWeight('bold');
     sheet.setFrozenRows(1);
   }
@@ -796,7 +770,7 @@ function log_(source, action, status, seconds, message) {
   try { user = Session.getEffectiveUser().getEmail(); } catch (e) { /* not available */ }
   sheet.appendRow([
     new Date(), user, source, action,
-    status.targetRelease || '', status.sheetRelease || '', status.sheetRows || '',
+    status.tableRelease || '', status.sheetRelease || '', status.sheetRows || '',
     seconds === null || seconds === undefined ? '' : Math.round(seconds),
     "'" + (message || ''),
   ]);
@@ -889,7 +863,7 @@ function setupSheet() {
 
   if (!getSheetState_().release) {
     const ui = SpreadsheetApp.getUi();
-    if (ui.alert('Load the report now?', 'The Report tab is empty. Run a refresh now (1–3 minutes)?', ui.ButtonSet.YES_NO) === ui.Button.YES) {
+    if (ui.alert('Load the report now?', 'The Report tab is empty. Run a refresh now (about a minute)?', ui.ButtonSet.YES_NO) === ui.Button.YES) {
       menuRefresh();
     }
   }
@@ -902,14 +876,13 @@ function getOrCreateTab_(name) {
 
 function setupStatusTab_() {
   const sheet = getOrCreateTab_(CONFIG.TABS.STATUS);
-  const asOf = sheet.getRange(STATUS_ROWS.asOf, 2).getValue();
   sheet.clear();
+  sheet.getRange(1, 1, sheet.getMaxRows(), sheet.getMaxColumns()).clearDataValidations().setBackground(null);
 
   const labels = {
-    asOf: ['Report as of date', 'Leave blank for the latest ClinVar release. Enter a date (YYYY-MM-DD) to build the report for the release in effect on that date, then use VCEP Report > Refresh now.'],
     needed: ['Refresh needed', ''],
-    targetRelease: ['Target ClinVar release', ''],
-    tableRelease: ['BigQuery table release', ''],
+    latestRelease: ['Latest ClinVar release in BigQuery', ''],
+    tableRelease: ['Report table release', ''],
     tableBuiltAt: ['BigQuery table built', ''],
     sheetRelease: ['Sheet data release', ''],
     sheetLoadedAt: ['Sheet loaded', 'The CvC review columns are current as of this time.'],
@@ -924,15 +897,12 @@ function setupStatusTab_() {
     sheet.getRange(r, 1).setValue(labels[key][0]).setFontWeight('bold');
     sheet.getRange(r, 3).setValue(labels[key][1]).setFontColor('#5f6368');
   });
-  sheet.getRange(STATUS_ROWS.asOf, 2).setValue(asOf).setNumberFormat('yyyy-mm-dd').setBackground('#fff8e1');
-  sheet.getRange(STATUS_ROWS.asOf, 2).setDataValidation(
-    SpreadsheetApp.newDataValidation().requireDate().setAllowInvalid(false)
-      .setHelpText('A date, or blank for the latest release.').build());
   sheet.getRange(STATUS_ROWS.dailyCheck, 2).setValue(describeTrigger_());
   sheet.setColumnWidth(1, 190);
   sheet.setColumnWidth(2, 300);
   sheet.setColumnWidth(3, 600);
   sheet.getRange(1, 1, STATUS_ROWS.dailyCheck, 3).setWrap(true).setVerticalAlignment('top');
+  PropertiesService.getDocumentProperties().setProperty('statusLayout', STATUS_LAYOUT);
   return sheet;
 }
 
@@ -986,7 +956,7 @@ function readmeRows_() {
 
     row(['Tabs'], 'h'),
     row(['Report', 'The data: one row per VCEP SCV × conflicting single-submitter SCV.']),
-    row(['Status', 'Which ClinVar release is loaded, whether a refresh is needed, and the "Report as of date" setting.']),
+    row(['Status', 'Which ClinVar release is loaded, whether a refresh is needed, and whether a newer release is waiting to be built.']),
     row(['Refresh Log', 'Every check and refresh: when, who, and what changed.']),
     row(['Dropped Reviews', 'Appears after a refresh removes rows you had filled in (see "Your notes" below).']),
     row([CONFIG.TABS.BACKUP + ' (hidden)', 'A copy of your notes taken before each refresh rewrites the Report tab (see "Your notes" below).']),
@@ -1019,7 +989,7 @@ function readmeRows_() {
     row(['<action> – submitted', 'Submitted to ClinVar. A flag shows here while ClinVar has not acted on it; once ClinVar flags the SCV it leaves the report.']),
     row(['no change', 'Reviewed: no change needed.']),
     row(['<action> – outdated, SCV updated since', 'The annotation is on an older version of the other SCV than the report shows. The submitter has updated it since: it may need a new look.']),
-    row(['<action> – on a later SCV version', 'Only with a "Report as of date": the annotation is on a newer version than that release has.']),
+    row(['<action> – on a later SCV version', 'The annotation is on a newer version of the other SCV than the report\'s release has. Happens while the report table is a release behind.']),
     p('cvc_review_notes holds the reason, the curator\'s notes, who annotated which version and when, the review, and the batch.'),
     p('Rows are listed by VCEP submitter, then VCEP SCV, then other submitter.'),
     p(''),
@@ -1050,11 +1020,11 @@ function readmeRows_() {
     row(['Keeping it current'], 'h'),
     p('Use the VCEP Report menu:'),
     row(['Check whether a refresh is needed', 'Compares the sheet with BigQuery and updates the Status tab.']),
-    row(['Refresh now', 'Rebuilds the BigQuery table if a different ClinVar release is needed, then reloads the Report tab. Takes 1–3 minutes.']),
+    row(['Refresh now', 'Reloads the Report tab from BigQuery: the current report table and the latest CvC annotations, reviews and submissions. Takes about a minute.']),
     row(['Turn on / off daily check', `Checks every morning around ${CONFIG.DAILY_CHECK_HOUR}:00 and refreshes when needed. It runs as the person who turned it on, and failures are emailed to them.`]),
-    p('A refresh is needed when (a) a new ClinVar release has been loaded into BigQuery, or the "Report as of date" on the Status tab points at a different release; or (b) CvC annotations, reviews or submissions behind the report changed since the sheet was loaded. (b) only needs a reload, which updates the CvC review columns.'),
-    p('To look at an older release, enter a date in "Report as of date" on the Status tab and refresh. Clear it and refresh again to return to the latest release.'),
-    p('Checking and refreshing need BigQuery access to the clingen-dev project. Viewing the sheet does not.'),
+    p('A refresh is needed when (a) the report table in BigQuery was rebuilt for a new ClinVar release, or (b) CvC annotations, reviews or submissions behind the report changed since the sheet was loaded.'),
+    p('New ClinVar releases: the clinvar-ingest pipeline rebuilds the report table after it processes each release, usually within a day of the release. The sheet never rebuilds it; the next refresh loads the new release. While a newer release is in BigQuery but the table has not caught up, the Status tab says so.'),
+    p('Checking and refreshing need read access to BigQuery in the clingen-dev project. Viewing the sheet needs no BigQuery access.'),
     p(''),
 
     row(['Columns'], 'h'),
@@ -1082,6 +1052,6 @@ function readmeRows_() {
   ].forEach(c => out.push(row(c)));
   out.push(p(''));
   out.push(row(['Source'], 'h'));
-  out.push(p('BigQuery: clingen-dev.variation_tracker.vcep_discrepancy_report_cvc, built by variation_tracker.vcep_discrepancy_report_rebuild. SQL and this script: clinvar-ingest-bq-tools/scripts/custom-reports/.'));
+  out.push(p('BigQuery: clingen-dev.variation_tracker.vcep_discrepancy_report_cvc, built by variation_tracker.vcep_discrepancy_report_rebuild, which the clinvar-ingest pipeline calls for each release (from clinvar_ingest.tracker_report_update_release). SQL and this script: clinvar-ingest-bq-tools/scripts/custom-reports/.'));
   return out;
 }
