@@ -36,11 +36,14 @@
 --     and recreates the table only when that release differs from the one the table
 --     already holds (newer or older), or when the table was built by an older
 --     definition (definition_version, kept in the table description). Otherwise it
---     does nothing. Either way it returns one row: requested_date, target_release,
---     previous_release, action ('rebuilt' | 'skipped'), reason.
+--     does nothing. It recreates the view only when the view is missing, its definition
+--     changed (view_version, kept in its description) or the table was rebuilt, so a
+--     call that changes nothing writes nothing and needs only read access. Either way
+--     it returns one row: requested_date, target_release, previous_release, action
+--     ('rebuilt' | 'skipped'), reason, view_action ('recreated' | 'unchanged').
 --   variation_tracker.vcep_discrepancy_report
 --     The snapshot for one release; release_date records which.
---   variation_tracker.vcep_discrepancy_report_cvc  (view, (re)created by the procedure)
+--   variation_tracker.vcep_discrepancy_report_cvc  (view, created by the procedure when needed)
 --     The table plus the most recent CvC annotation on the other SCV, joined at query
 --     time so it is current without a rebuild. Read this one. cvc_review_status and
 --     cvc_review_notes come first: the annotation's action and where it stands
@@ -62,6 +65,11 @@ BEGIN
   -- Stored in the table's description. Bump it whenever the table definition below
   -- changes, so the next call rebuilds even if the release is unchanged.
   DECLARE definition_version STRING DEFAULT 'vcep_discrepancy_report definition v2';
+  -- Stored in the view's description. Bump it whenever the view definition below
+  -- changes; the view is only recreated when this differs from the deployed view's.
+  DECLARE view_version STRING DEFAULT 'vcep_discrepancy_report_cvc definition v2';
+  DECLARE previous_view_version STRING;
+  DECLARE view_action STRING DEFAULT 'unchanged';
   DECLARE target_release DATE;
   DECLARE previous_release DATE;
   DECLARE previous_definition STRING;
@@ -228,72 +236,95 @@ BEGIN
     SET action = 'rebuilt';
   END IF;
 
-  -- Created here rather than at file level because BigQuery checks that the table
-  -- exists when a view is created. Recreated on every call so a redeployed definition
-  -- takes effect without a rebuild.
-  CREATE OR REPLACE VIEW `variation_tracker.vcep_discrepancy_report_cvc` AS
-  WITH latest_cvc AS (
-    -- Most recent CvC annotation per SCV id (any version), with its review and batch.
+  -- The view is created here rather than at file level because BigQuery checks that
+  -- the table exists when a view is created. It is recreated only when it is missing,
+  -- was built by another definition (view_version, kept in its description), or the
+  -- table was just rebuilt. Otherwise the call writes nothing, so a reload works for
+  -- callers with read-only access to variation_tracker.
+  SET previous_view_version = (
+    SELECT JSON_VALUE(option_value)
+    FROM `variation_tracker.INFORMATION_SCHEMA.TABLE_OPTIONS`
+    WHERE table_name = 'vcep_discrepancy_report_cvc' AND option_name = 'description'
+  );
+  IF action = 'rebuilt'
+    OR previous_view_version IS DISTINCT FROM view_version
+    OR NOT EXISTS (
+      SELECT 1
+      FROM `variation_tracker.INFORMATION_SCHEMA.TABLES`
+      WHERE table_name = 'vcep_discrepancy_report_cvc'
+    )
+  THEN
+    CREATE OR REPLACE VIEW `variation_tracker.vcep_discrepancy_report_cvc` AS
+    WITH latest_cvc AS (
+      -- Most recent CvC annotation per SCV id (any version), with its review and batch.
+      SELECT
+        scv_id, scv_ver, action, reason, notes, curator, annotated_date,
+        review_status, reviewer, review_notes, batch_id, batch_date,
+        is_submitted_annotation
+      FROM `clinvar_curator.cvc_annotations`("LATEST")
+      WHERE TRUE
+      QUALIFY ROW_NUMBER() OVER (PARTITION BY scv_id ORDER BY annotated_on DESC) = 1
+    ),
+    joined AS (
+      SELECT
+        r.*,
+        SAFE_CAST(SPLIT(r.other_scv, ".")[SAFE_OFFSET(1)] AS INT64) AS other_scv_ver,
+        c.* EXCEPT (scv_id)
+      FROM `variation_tracker.vcep_discrepancy_report` r
+      LEFT JOIN latest_cvc c
+        ON c.scv_id = r.other_scv_id
+    )
     SELECT
-      scv_id, scv_ver, action, reason, notes, curator, annotated_date,
-      review_status, reviewer, review_notes, batch_id, batch_date,
-      is_submitted_annotation
-    FROM `clinvar_curator.cvc_annotations`("LATEST")
-    WHERE TRUE
-    QUALIFY ROW_NUMBER() OVER (PARTITION BY scv_id ORDER BY annotated_on DESC) = 1
-  ),
-  joined AS (
-    SELECT
-      r.*,
-      SAFE_CAST(SPLIT(r.other_scv, ".")[SAFE_OFFSET(1)] AS INT64) AS other_scv_ver,
-      c.* EXCEPT (scv_id)
-    FROM `variation_tracker.vcep_discrepancy_report` r
-    LEFT JOIN latest_cvc c
-      ON c.scv_id = r.other_scv_id
-  )
-  SELECT
-    -- CvC status of the other SCV: the sheet's columns A and B (issue #59).
-    -- cvc_review_status is a short, fixed set of values so it can be filtered on.
-    CASE
-      WHEN j.action IS NULL THEN "not annotated"
-      WHEN j.scv_ver < j.other_scv_ver THEN CONCAT(j.action, " – outdated, SCV updated since")
-      WHEN j.scv_ver > j.other_scv_ver THEN CONCAT(j.action, " – on a later SCV version")
-      WHEN j.review_status IS NULL THEN CONCAT(j.action, " – awaiting review")
-      WHEN j.is_submitted_annotation THEN CONCAT(j.action, " – submitted")
-      WHEN j.review_status = "OK" AND j.action = "no change" THEN "no change"
-      WHEN j.review_status = "OK" THEN CONCAT(j.action, " – reviewed, not submitted")
-      ELSE CONCAT(j.action, " – review: ", j.review_status)
-    END AS cvc_review_status,
-    -- The details, " | " separated; ARRAY_TO_STRING leaves out the NULL parts.
-    ARRAY_TO_STRING([
-      j.reason,
-      CONCAT("notes: ", NULLIF(TRIM(j.notes), "")),
-      IF(j.action IS NULL, NULL,
-        FORMAT("annotated %t on v%t%s by %s", j.annotated_date, j.scv_ver,
-          IF(j.scv_ver = j.other_scv_ver, "", FORMAT(" (report has v%t)", j.other_scv_ver)),
-          IFNULL(j.curator, "?"))),
-      IF(j.review_status IS NULL, NULL,
-        CONCAT("review ", j.review_status, IFNULL(CONCAT(" by ", j.reviewer), ""),
-          IFNULL(CONCAT(": ", NULLIF(TRIM(j.review_notes), "")), ""))),
-      IF(j.batch_id IS NULL, NULL,
-        CONCAT("batch ", j.batch_id, IFNULL(FORMAT(" (%t)", j.batch_date), ""),
-          IF(j.is_submitted_annotation, ", submitted to ClinVar", "")))
-    ], " | ") AS cvc_review_notes,
-    j.* EXCEPT (
-      other_scv_id, other_scv_ver, scv_ver, action, reason, notes, curator, annotated_date,
-      review_status, reviewer, review_notes, batch_id, batch_date, is_submitted_annotation),
-    j.action AS other_cvc_action,
-    j.reason AS other_cvc_reason,
-    j.annotated_date AS other_cvc_annotated_date,
-    j.scv_ver AS other_cvc_scv_ver,
-    j.curator AS other_cvc_curator
-  FROM joined j;
+      -- CvC status of the other SCV: the sheet's columns A and B (issue #59).
+      -- cvc_review_status is a short, fixed set of values so it can be filtered on.
+      CASE
+        WHEN j.action IS NULL THEN "not annotated"
+        WHEN j.scv_ver < j.other_scv_ver THEN CONCAT(j.action, " – outdated, SCV updated since")
+        WHEN j.scv_ver > j.other_scv_ver THEN CONCAT(j.action, " – on a later SCV version")
+        WHEN j.review_status IS NULL THEN CONCAT(j.action, " – awaiting review")
+        WHEN j.is_submitted_annotation THEN CONCAT(j.action, " – submitted")
+        WHEN j.review_status = "OK" AND j.action = "no change" THEN "no change"
+        WHEN j.review_status = "OK" THEN CONCAT(j.action, " – reviewed, not submitted")
+        ELSE CONCAT(j.action, " – review: ", j.review_status)
+      END AS cvc_review_status,
+      -- The details, " | " separated; ARRAY_TO_STRING leaves out the NULL parts.
+      ARRAY_TO_STRING([
+        j.reason,
+        CONCAT("notes: ", NULLIF(TRIM(j.notes), "")),
+        IF(j.action IS NULL, NULL,
+          FORMAT("annotated %t on v%t%s by %s", j.annotated_date, j.scv_ver,
+            IF(j.scv_ver = j.other_scv_ver, "", FORMAT(" (report has v%t)", j.other_scv_ver)),
+            IFNULL(j.curator, "?"))),
+        IF(j.review_status IS NULL, NULL,
+          CONCAT("review ", j.review_status, IFNULL(CONCAT(" by ", j.reviewer), ""),
+            IFNULL(CONCAT(": ", NULLIF(TRIM(j.review_notes), "")), ""))),
+        IF(j.batch_id IS NULL, NULL,
+          CONCAT("batch ", j.batch_id, IFNULL(FORMAT(" (%t)", j.batch_date), ""),
+            IF(j.is_submitted_annotation, ", submitted to ClinVar", "")))
+      ], " | ") AS cvc_review_notes,
+      j.* EXCEPT (
+        other_scv_id, other_scv_ver, scv_ver, action, reason, notes, curator, annotated_date,
+        review_status, reviewer, review_notes, batch_id, batch_date, is_submitted_annotation),
+      j.action AS other_cvc_action,
+      j.reason AS other_cvc_reason,
+      j.annotated_date AS other_cvc_annotated_date,
+      j.scv_ver AS other_cvc_scv_ver,
+      j.curator AS other_cvc_curator
+    FROM joined j;
+
+    EXECUTE IMMEDIATE FORMAT(
+      "ALTER VIEW `variation_tracker.vcep_discrepancy_report_cvc` SET OPTIONS (description = %T)",
+      view_version);
+
+    SET view_action = 'recreated';
+  END IF;
 
   SELECT
     on_date AS requested_date,
     target_release,
     previous_release,
     action,
-    reason;
+    reason,
+    view_action;
 
 END;

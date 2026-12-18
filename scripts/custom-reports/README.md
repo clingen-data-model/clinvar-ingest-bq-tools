@@ -133,7 +133,9 @@ covers every expert panel, including ones with no tracker report (e.g. ENIGMA).
 - `variation_tracker.vcep_discrepancy_report_cvc` — view: `cvc_review_status`,
   `cvc_review_notes`, the table, and the `other_cvc_*` columns, joined at query time so
   CvC annotations, reviews and submissions are current without a rebuild.
-  (Re)created by each procedure call. Read this one.
+  Created by the procedure when it is missing, its definition changed or the table was
+  rebuilt; otherwise left alone, so a call that changes nothing writes nothing. Read this
+  one.
 
 Deploying the file (CI runs it on merge) only defines the procedure; it builds nothing.
 

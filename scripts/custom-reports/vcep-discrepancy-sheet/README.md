@@ -21,7 +21,8 @@ whether the data is stale.
 
 The sheet's release, load time, row count and view fingerprint are stored in document
 properties; all but the fingerprint are shown on the Status tab. Every refresh, a
-reload included, calls the procedure first, so a redeployed view takes effect. The procedure also skips the rebuild on its own when the
+reload included, calls the procedure first, so a redeployed table or view definition
+takes effect. When the table and view are current the call writes nothing. The procedure also skips the rebuild on its own when the
 release already matches, so calling it is always safe.
 
 ## Report columns
@@ -105,8 +106,15 @@ clasp push -f
 
 ## Permissions
 
-- Running a check or refresh needs BigQuery access to `clingen-dev`: run jobs, read
-  `clinvar_ingest` and `clinvar_curator`, and write `variation_tracker`.
+- A check, and a refresh that only reloads, need read access in `clingen-dev`: run
+  jobs, and read `clinvar_ingest`, `clinvar_curator` and `variation_tracker` (the
+  `clingen-data-read` group has this).
+- A refresh that rebuilds also needs write access to `variation_tracker`
+  (`roles/bigquery.dataEditor`). That is when the target ClinVar release changed, or a
+  redeployed definition changed the table (`definition_version`) or the view
+  (`view_version`). Without it the procedure call fails with "Access Denied …
+  bigquery.tables.create". The daily check, turned on by someone with write access,
+  runs as them and does these rebuilds.
 - Viewing the sheet needs only Sheets access.
 - The procedure must exist before the first refresh. CI deploys it when
   `vcep-discrepancy-report-proc.sql` merges to main, or run

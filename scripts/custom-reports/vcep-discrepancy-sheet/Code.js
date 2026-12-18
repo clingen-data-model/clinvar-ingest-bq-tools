@@ -265,8 +265,9 @@ function runRefresh_(source, options) {
     }
 
     // Every refresh calls the procedure, a reload too: it skips the table cheaply when
-    // it is current, rebuilds it when its definition changed (which this script cannot
-    // see), and always recreates the view, so a redeployed view takes effect.
+    // it is current and rebuilds it when its definition changed (which this script
+    // cannot see), and recreates the view only when its definition changed. A call
+    // that changes nothing writes nothing, so reloads need only read access.
     const proc = callRebuild_(status.asOf);
     const procMessage = proc
       ? `Procedure ${proc.action}: ${proc.previous_release || 'none'} → ${proc.target_release}. `
@@ -1054,7 +1055,7 @@ function readmeRows_() {
     row(['Turn on / off daily check', `Checks every morning around ${CONFIG.DAILY_CHECK_HOUR}:00 and refreshes when needed. It runs as the person who turned it on, and failures are emailed to them.`]),
     p('A refresh is needed when (a) a new ClinVar release has been loaded into BigQuery, or the "Report as of date" on the Status tab points at a different release; or (b) CvC annotations, reviews or submissions behind the report changed since the sheet was loaded. (b) only needs a reload, which updates the CvC review columns.'),
     p('To look at an older release, enter a date in "Report as of date" on the Status tab and refresh. Clear it and refresh again to return to the latest release.'),
-    p('Checking and refreshing need BigQuery access to the clingen-dev project. Viewing the sheet does not.'),
+    p('Checking and refreshing need read access to BigQuery in the clingen-dev project. A refresh that has to rebuild the BigQuery table (a new ClinVar release, or an updated report definition) also needs write access to the variation_tracker dataset; without it the refresh stops with "Access Denied". The daily check, turned on by someone with write access, does those rebuilds. Viewing the sheet needs no BigQuery access.'),
     p(''),
 
     row(['Columns'], 'h'),
