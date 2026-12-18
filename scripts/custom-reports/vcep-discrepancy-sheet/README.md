@@ -9,21 +9,43 @@ The SQL is in [`../vcep-discrepancy-report-proc.sql`](../vcep-discrepancy-report
 
 The script adds a **VCEP Report** menu to the sheet, writes the README and Status tabs,
 loads `variation_tracker.vcep_discrepancy_report_cvc` into the Report tab, and decides
-whether the data is stale.
+whether the data is stale. It never writes to BigQuery, so anyone with read access can
+refresh.
+
+## Who builds the report table
+
+The clinvar-ingest pipeline does, once per ClinVar release. Its stored-procedures job
+calls `clinvar_ingest.tracker_report_update_release(<release dataset>)`
+([`tracker-report-update-release-proc.sql`](../../tracker-report-update/tracker-report-update-release-proc.sql)),
+which ends by calling `variation_tracker.vcep_discrepancy_report_rebuild(<release date>)`.
+That call:
+
+- runs only when the release is the same as or newer than the one the table holds, so
+  reprocessing an old release does not move the report backwards;
+- does nothing when the table and view are already current and their definitions
+  unchanged;
+- catches its own errors and returns them as a `WARNING:` row in the job's output, so a
+  failure cannot stop the rest of the pipeline. The sheet's Status tab then shows the
+  table a release behind.
+
+A redeployed table or view definition takes effect at the next pipeline run. To apply
+it sooner, or to rebuild by hand, someone with write access to `variation_tracker` runs
+`CALL variation_tracker.vcep_discrepancy_report_rebuild(NULL)`.
 
 ## How staleness is decided
 
 | Check | Result |
 |---|---|
-| The table doesn't exist, or its `release_date` differs from the target release (`release_on(<Report as of date> or today)`) | **rebuild**: `CALL variation_tracker.vcep_discrepancy_report_rebuild(<date or NULL>)`, then reload |
+| The table doesn't exist | **unavailable**: a refresh stops and says the pipeline builds it |
 | The sheet's release differs from the table's | **reload** |
 | A fingerprint of the view (`BIT_XOR(FARM_FINGERPRINT(TO_JSON_STRING(row)))`) differs from the one taken when the sheet was loaded | **reload** (the `_cvc` view joins CvC annotations, reviews and submissions live) |
 
+When `release_on(CURRENT_DATE())` is newer than the table's release, the Status tab and
+the check's message say the pipeline has not caught up yet. That is a note, not a
+refresh: only the pipeline rebuilds the table.
+
 The sheet's release, load time, row count and view fingerprint are stored in document
-properties; all but the fingerprint are shown on the Status tab. Every refresh, a
-reload included, calls the procedure first, so a redeployed table or view definition
-takes effect. When the table and view are current the call writes nothing. The procedure also skips the rebuild on its own when the
-release already matches, so calling it is always safe.
+properties; all but the fingerprint are shown on the Status tab.
 
 ## Report columns
 
@@ -89,7 +111,8 @@ clasp open           # opens the script editor
 The README tab is rewritten automatically when the sheet is opened, or after a
 refresh, if its text in `readmeRows_()` changed since it was last written (an MD5 of
 the rows is kept in the `readmeDigest` document property). After a `clasp push`,
-reloading the sheet in the browser is enough.
+reloading the sheet in the browser is enough. The Status tab is rebuilt the same way
+when `STATUS_LAYOUT` in `Code.js` changes, so values never land next to old labels.
 
 First use in the sheet: reload the page, then **VCEP Report > Set up / reset README and
 Status tabs** (this asks for authorization once), and accept the offer to load the report.
@@ -106,16 +129,10 @@ clasp push -f
 
 ## Permissions
 
-- A check, and a refresh that only reloads, need read access in `clingen-dev`: run
-  jobs, and read `clinvar_ingest`, `clinvar_curator` and `variation_tracker` (the
-  `clingen-data-read` group has this).
-- A refresh that rebuilds also needs write access to `variation_tracker`
-  (`roles/bigquery.dataEditor`). That is when the target ClinVar release changed, or a
-  redeployed definition changed the table (`definition_version`) or the view
-  (`view_version`). Without it the procedure call fails with "Access Denied …
-  bigquery.tables.create". The daily check, turned on by someone with write access,
-  runs as them and does these rebuilds.
+- Checking and refreshing need read access in `clingen-dev`: run jobs, and read
+  `clinvar_ingest`, `clinvar_curator` and `variation_tracker`. The `clingen-data-read`
+  group has this. The sheet never writes to BigQuery.
 - Viewing the sheet needs only Sheets access.
-- The procedure must exist before the first refresh. CI deploys it when
-  `vcep-discrepancy-report-proc.sql` merges to main, or run
-  `bq query --nouse_legacy_sql < ../vcep-discrepancy-report-proc.sql` by hand.
+- Rebuilding the table needs write access to `variation_tracker`. The pipeline's
+  service account (`clinvar-ingest-pipeline@clingen-dev`) has it.
+- CI deploys both procedures when their files merge to main.

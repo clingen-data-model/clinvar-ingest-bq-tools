@@ -50,6 +50,11 @@
 --     (outdated, awaiting review, submitted, ...), then its reason, notes, review and
 --     batch. other_cvc_* hold the annotation's raw fields.
 --
+-- Who calls it:
+--   clinvar_ingest.tracker_report_update_release(release_schema), which the
+--   clinvar-ingest pipeline runs after it processes each release, calls this with that
+--   release's date. The CvC sheet never calls it; it only reads the _cvc view.
+--
 -- Usage:
 --   CALL `variation_tracker.vcep_discrepancy_report_rebuild`(NULL);            -- latest release
 --   CALL `variation_tracker.vcep_discrepancy_report_rebuild`(DATE '2026-06-15'); -- release in effect then
