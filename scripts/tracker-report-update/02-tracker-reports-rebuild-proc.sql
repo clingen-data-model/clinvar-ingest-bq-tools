@@ -543,6 +543,11 @@ BEGIN
     AND
     vp.variation_id = rsr.variation_id
     AND
+    -- only the SCVs the priority was computed from (excludes somatic/oncogenicity SCVs)
+    rsr.statement_type = vp.statement_type
+    AND
+    rsr.proposition_type = vp.proposition_type
+    AND
     rsr.rank = vp.priority_rank
     AND
     vp.report_release_date BETWEEN rsr.eff_start_release_date AND rsr.eff_end_release_date
@@ -562,6 +567,10 @@ BEGIN
   LEFT JOIN `clinvar_ingest.clinvar_vcv_classifications` vvc
   ON
     vp.variation_id = vvc.variation_id
+    AND
+    -- a VCV has one aggregate classification per statement type; without this
+    -- a variation with germline + somatic/oncogenicity classifications doubles every row
+    vvc.statement_type = vp.statement_type
     AND
     vp.report_release_date BETWEEN vvc.start_release_date AND vvc.end_release_date
   JOIN _all_releases rel
